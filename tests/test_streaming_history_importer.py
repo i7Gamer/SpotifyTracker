@@ -75,6 +75,30 @@ class TestMusicoletImport(unittest.TestCase):
         tracks = list(gen)
         self.assertEqual(len(tracks), 1)
 
+    def test_csv_ingestion_preserves_line_breaks_in_quoted_fields(self):
+        importer = self._mockedImporter()
+        header = MUSICOLET_CSV.partition("\n")[0]
+        for end in ("\n", "\r\n", "\r"):
+            with self.subTest(newline=end):
+                first = f'/music/song.mp3,"Song{end}One, Continued",Artist One,Album One,Artist One,,Pop,2020,200000,1'
+                second = '/music/second.mp3,Another Song,Artist One,Album One,Artist One,,Pop,2020,200000,1'
+                rows, exportType = importer._convertToList(end.join([header, first, second]))
+                self.assertEqual(exportType, "musicoletPremium")
+                self.assertEqual(importer.expectedEntryCount(rows, exportType), 2)
+                self.assertEqual(
+                    [play[0] for play in importer._expandMusicoletRows(rows)],
+                    [f"Song{end}One, Continued", "Another Song"],
+                )
+
+    def test_csv_ingestion_does_not_split_a_unicode_separator_in_an_unquoted_path(self):
+        importer = self._mockedImporter()
+        rows, exportType = importer._convertToList(
+            MUSICOLET_CSV.replace("/music/song.mp3", "/music/disc\u2028song.mp3"))
+        stats = {}
+        self.assertEqual(importer.expectedEntryCount(rows, exportType), 1)
+        self.assertEqual(importer._expandMusicoletRows(rows, stats=stats)[0][0], "Song One")
+        self.assertEqual(stats.get("droppedMalformed", 0), 0)
+
     def test_expected_entry_count_expands_musicolet_play_counts(self):
         """The import progress bar counts PLAYS against a denominator that was
         len(parsedHistory) - CSV ROWS. One Musicolet row carries a play count
@@ -124,11 +148,8 @@ class TestMusicoletImport(unittest.TestCase):
         self.assertEqual(stats, {})
 
     def _musicoletRows(self, *dataRows):
-        """Rows as the importer really receives them - _convertToList strips the
-        header before anything else sees them (splitlines()[1:]), and coverage()
-        is fed the same stripped list. Nothing downstream ever meets the header
-        row, which matters here: `int("DURATION_MS")` would otherwise land in
-        the very drop counter these tests are about."""
+        """Data rows only, as passed by _convertToList after the header.
+        The header's `int("DURATION_MS")` would otherwise be counted as a drop."""
         return list(dataRows)
 
     def test_an_unreadable_csv_row_is_counted_as_a_malformed_drop(self):
