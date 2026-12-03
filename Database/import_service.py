@@ -265,7 +265,13 @@ class ImportMixin:
                     "Skipping backfilled play for track %s (%s): a confirmed recording already exists "
                     "for played_at=%s", entry["id"], track.get("name", "unknown"), entry["playedAt"])
         self._logCommittedMetadataRepair("live", repairResult)
-        self.updatePlaylists(entry.get("playedFrom"))
+        try:
+            self.updatePlaylists(entry.get("playedFrom"))
+        except Exception as exc:
+            # The play transaction is already durable. A missing playlist name
+            # can be filled on another play; it is not a failed history write.
+            _dbmod.logger.warning("Play history committed, but playlist metadata was not updated (%s)",
+                                  type(exc).__name__)
         return was_inserted
 
     def appendTrackData(self, timestamp, track, timePlayed, context=None, source="listener",

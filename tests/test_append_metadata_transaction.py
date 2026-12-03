@@ -14,11 +14,12 @@ N's half-written catalog rows were committed by item N+1.
 import sqlite3
 import sys
 import os
-from unittest.mock import patch
+from contextlib import closing
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from conftest import DatabaseTestCase, normalizeTrackForTest
+from conftest import DatabaseTestCase, normalizeTrackForTest, rawSpotifyTrackForTest
 
 
 def _meta(trackId, playedAt):
@@ -35,6 +36,59 @@ class TestAppendMetadataTransaction(DatabaseTestCase):
     def setUp(self):
         super().setUp()
         self.db = self._makeDb({}, [])
+
+    def test_playlist_write_failure_does_not_mark_a_committed_listen_as_lost(self):
+        from Database.Listeners.spotifyListener import Listener
+
+        listener = Listener.__new__(Listener)  # no Spotify session or polling thread
+        listener.user = self.db.user
+        listener.recentlyPlayed_Z1 = []
+        listener.sp = Mock()
+        listener.sp.current_user_recently_played.return_value = [{
+            "track": rawSpotifyTrackForTest("demo"), "played_at": 100,
+            "ms_played": 12034, "context": {"uri": "spotify:playlist:synthetic"},
+        }]
+        self.db.listener = listener
+        conn = self.db.repo.connection()
+        conn.execute("CREATE TEMP TRIGGER fail_playlist BEFORE INSERT ON playlists "
+                     "BEGIN SELECT RAISE(ABORT, 'synthetic playlist failure'); END")
+        with (patch.object(listener, "_validateCurrentUser", return_value=True),
+              patch.object(listener, "_observePlaybackForStaleness"),
+              patch.object(listener, "playlistName", return_value="Example") as fetchName,
+              self.assertLogs("Database.database", level="WARNING") as logs):
+            listener._checkOnce(self.db._addToDatabaseFromListener, onStale=None)
+            listener._checkOnce(self.db._addToDatabaseFromListener, onStale=None)
+
+        self.assertIsNone(self.db.listener_last_error)
+        self.assertEqual(self.db.listener_error_count, 0)
+        self.assertTrue(any("playlist metadata" in line.lower() for line in logs.output), logs.output)
+        fetchName.assert_called_once_with("synthetic")  # unchanged polls don't re-fetch the name
+        self.assertFalse(self.db.repo.playlistKnown("synthetic", "playlist"))
+        # Check from a different connection: a pending row is NOT proof of commit.
+        path = conn.execute("PRAGMA database_list").fetchone()["file"]
+        with closing(sqlite3.connect(path)) as reader:
+            self.assertEqual(reader.execute("SELECT track_id, played_at, time_played, played_from FROM plays "
+                                            "WHERE username=?", (self.db.user,)).fetchall(),
+                             [("demo", 100, 12034, "playlist:synthetic")])
+
+    def test_post_commit_enrichment_preserves_insert_and_duplicate_results(self):
+        meta = {**_meta("duplicate", 600), "playedFrom": "playlist:synthetic"}
+        with (patch.object(self.db, "updatePlaylists", side_effect=sqlite3.OperationalError("offline")),
+              self.assertLogs("Database.database", level="WARNING")):
+            self.assertTrue(self.db.appendMetadata(meta))
+            self.assertFalse(self.db.appendMetadata(meta))
+        self.assertEqual(self.db.getEntriesCount(includeSkips=True), 1)
+
+    def test_primary_writer_lock_is_not_an_enrichment_warning(self):
+        conn = self.db.repo.connection()
+        path = conn.execute("PRAGMA database_list").fetchone()["file"]
+        conn.execute("PRAGMA busy_timeout=0")  # private DB/connection for this test
+        with closing(sqlite3.connect(path)) as holder, patch.object(self.db, "updatePlaylists") as enrich:
+            holder.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                self.db.appendMetadata(_meta("not-recorded", 600))
+        enrich.assert_not_called()
+        self.assertEqual(self.db.getEntriesCount(includeSkips=True), 0)
 
     def test_a_failed_play_insert_leaves_nothing_staged(self):
         """The failure appendMetadata is actually exposed to: upsertTrack has
