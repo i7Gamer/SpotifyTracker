@@ -206,6 +206,13 @@ def register(app, dashboard):
                     # stuck import into an unraisable-exception warning and
                     # nothing more useful.
                     logger.exception("Could not release the import slot for user %s", username)
+                finally:
+                    # The progress guard also uses SQLite. Close the one-shot
+                    # worker's own connection after its last database access.
+                    try:
+                        db.repo.connectionManager.close()
+                    except Exception:
+                        logger.exception("Could not close the import database connection for user %s", username)
 
         thread = threading.Thread(target=_runImportBatch, daemon=True)
         thread.start()

@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 """Overwrite scope through real export parsing, staging, and temporary SQLite."""
+from contextlib import contextmanager
 import datetime
 import io
 import json
+import sqlite3
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -97,6 +99,64 @@ class TestOverwriteFileCoverage(DatabaseTestCase, AppTestCase):
             self.assertEqual(len(launched), 1)
             launched[0].join(timeout=10)
             self.assertFalse(launched[0].is_alive(), "import worker did not reach its terminal status")
+
+    @contextmanager
+    def _assertImportWorkerClosesConnections(self, db):
+        manager = db.repo.connectionManager
+        requestThread = threading.current_thread()
+        openConnection = manager._newConnection
+        workerConnections = []
+
+        def recordConnection():
+            conn = openConnection()
+            if threading.current_thread() is not requestThread:
+                # Keep each real handle alive until the assertion so garbage
+                # collection or platform unlink behaviour can't hide the leak.
+                workerConnections.append(conn)
+                self.addCleanup(conn.close)
+            return conn
+
+        with patch.object(manager, "_newConnection", side_effect=recordConnection):
+            yield
+
+        self.assertTrue(workerConnections, "the route worker did not open a SQLite connection")
+        for conn in workerConnections:
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
+                conn.execute("SELECT 1")
+
+    def test_import_worker_closes_its_sqlite_connection_after_success(self):
+        db = self._makeDb({}, [])
+        requestConn = db.repo.connection()
+
+        with self._assertImportWorkerClosesConnections(db):
+            self._submitJson(db, [_entry("imported-track", _ts(2))])
+            self.assertEqual(db.readProgress()["status"], "complete")
+            self.assertIn("imported-track", self._trackedRows(db))
+            self.assertIs(db.repo.connection(), requestConn)
+
+    def test_import_worker_closes_its_sqlite_connection_after_releasing_a_crashed_slot(self):
+        db = self._makeDb({}, [])
+        with self._assertImportWorkerClosesConnections(db):
+            with patch.object(db, "importHistoryBatch", side_effect=RuntimeError("synthetic import failure")):
+                self._submitJson(db, [_entry("imported-track", _ts(2))])
+            progress = db.readProgress()
+            self.assertEqual(progress["status"], "failed")
+            self.assertTrue(progress["error"])
+            self.assertIn("Import stopped unexpectedly.", progress["message"])
+            self.assertFalse(self._rows(db))
+
+    def test_import_worker_closes_its_sqlite_connection_even_when_the_progress_guard_fails(self):
+        db = self._makeDb({}, [])
+        with self._assertImportWorkerClosesConnections(db):
+            with (
+                patch.object(db, "readProgress", side_effect=RuntimeError("synthetic progress read failure")) as read,
+                self.assertLogs("routes.system", level="ERROR") as logs,
+            ):
+                self._submitJson(db, [_entry("imported-track", _ts(2))])
+            read.assert_called_once_with()
+            self.assertIn("Could not release the import slot", "\n".join(logs.output))
+            self.assertEqual(db.readProgress()["status"], "complete")
+            self.assertIn("imported-track", self._trackedRows(db))
 
     def test_zip_overwrite_preserves_same_year_hole_and_replaces_only_uploaded_ranges(self):
         feb, june, oct_ = _ts(2), _ts(6), _ts(10)
