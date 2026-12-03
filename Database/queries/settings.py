@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import logging
+from os import environ
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from Database.queries._base import (
     ALBUM_BIO_FETCH_WORKERS_KEY,
@@ -70,6 +72,9 @@ from Database.queries._base import (
 from config import MEDIA_FOLDER_SIZE_CACHE_TTL_SECONDS
 
 logger = logging.getLogger(__name__)
+
+MUSICOLET_ARCHIVE_TIMEZONE_KEY = "musicolet_archive_timezone"
+MUSICOLET_LEGACY_TZ_ENV = "MUSICOLET_LEGACY_TZ"
 
 # Ceiling on the OS-level folder scan (`du` on Linux, PowerShell on Windows).
 # It is the fast path, not the answer: a scan that hits this falls through to
@@ -224,6 +229,43 @@ class SettingQueries:
             """,
             (key, value),
         )
+
+    def pinMusicoletArchiveTimezone(self, *, forImport: bool = False) -> ZoneInfo | None:
+        """Pin a fresh archive to UTC, or a legacy archive to a supplied zone.
+
+        The server's current display zone cannot identify an older archive's
+        zone. Leave a populated, unpinned DB alone on startup. The operator's
+        explicit legacy zone is read only when Musicolet actually needs it.
+        """
+        saved = self.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY)
+        if saved is None:
+            conn = self._conn()
+            emptyHistory = "NOT EXISTS (SELECT 1 FROM plays UNION ALL SELECT 1 FROM imported_files)"
+            if conn.execute(f"SELECT {emptyHistory}").fetchone()[0]:
+                # Check the emptiness again inside the write statement: an
+                # import could have produced history since the read above.
+                with conn:
+                    conn.execute(f"""INSERT OR IGNORE INTO app_settings (key, value)
+                                     SELECT ?, 'UTC' WHERE {emptyHistory}""",
+                                 (MUSICOLET_ARCHIVE_TIMEZONE_KEY,))
+                saved = self.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY)
+            if saved is None and forImport:
+                legacyZone = environ.get(MUSICOLET_LEGACY_TZ_ENV, "").strip()
+                if not legacyZone:
+                    return None
+                try:
+                    ZoneInfo(legacyZone)
+                except (ZoneInfoNotFoundError, ValueError):
+                    return None
+                with conn:
+                    conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES (?, ?)",
+                                 (MUSICOLET_ARCHIVE_TIMEZONE_KEY, legacyZone))
+                saved = self.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY)
+
+        try:
+            return ZoneInfo(saved) if saved else None
+        except (ZoneInfoNotFoundError, ValueError):
+            return None
 
     # ---- Typed numeric settings ------------------------------------------------
 

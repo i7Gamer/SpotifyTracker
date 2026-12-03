@@ -1036,7 +1036,10 @@ class TestMusicoletOverwriteAbortEndToEnd(_OverwriteTestBase):
         ])
         before = self._playedAts(db)
 
-        outcomes = self._runReal(db, "\n".join([self._HEADER, self._GOOD_ROW, self._SHIFTED_ROW]))
+        # The fixture models an existing archive. Supply its known basis so
+        # this test still reaches the distinct malformed-CSV safeguard.
+        with patch.dict(os.environ, {"MUSICOLET_LEGACY_TZ": "UTC"}):
+            outcomes = self._runReal(db, "\n".join([self._HEADER, self._GOOD_ROW, self._SHIFTED_ROW]))
 
         self.assertEqual(outcomes, ["failed"])
         #< the UNREADABLE guard specifically - aborting via a lookup failure or

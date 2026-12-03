@@ -132,6 +132,22 @@ The admin console's **"Restart app to apply"** button (hidden unless `ALLOW_INST
 - **Docker** already does (`restart: always`), so it is safe to enable there.
 - **Running `python wsgi.py` directly**, wrap it in a supervisor first (NSSM, a Task Scheduler task, or `while ($true) { python wsgi.py }`) — otherwise the button just stops the app with nothing to bring it back.
 
+### Re-importing Musicolet CSV history
+
+Musicolet backups give play counts, not timestamps for individual listens.
+SpotifyTracker generates an archive timeline for them. Once saved in the
+database, its timezone does not change when you change `TZ` or a profile's
+display timezone. Fresh databases use UTC.
+
+On an upgraded database that already contains listening or import history,
+the app cannot tell which timezone created old Musicolet timestamps. Before
+the first Musicolet import after upgrading, set `MUSICOLET_LEGACY_TZ` to the
+original IANA timezone (for example `Europe/Zurich`) and restart. You can set
+it after the app has already started; startup and ordinary Spotify imports
+don't require it. The first Musicolet import pins that zone without rewriting
+existing plays. If older imports already used multiple timezones, the app
+doesn't try to merge or move those plays.
+
 ## Backups
 
 Listening history, tracks, images and login sessions all live in one SQLite file at `Database/Data/spotify_stats.db`. The cover and artist images sit beside it in `Database/Data/Media/` and belong in the same backup — a database restored without them still works, but every image is re-downloaded on demand.
