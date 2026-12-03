@@ -224,7 +224,7 @@ class TestImportThreadReleasesTheRunningSlot(AppTestCase):
     that user out of importing anything, permanently, with no UI to clear it.
 
     Database.importHistoryBatch does write a terminal state on every failure it
-    can see - but not every line is inside those try blocks (_computeCoveredRange
+    can see - but not every line is inside those try blocks (_preflightOverwriteFiles
     runs before the first one, and the terminal writeProgress calls are
     themselves unguarded). This is the backstop for whatever gets through.
 

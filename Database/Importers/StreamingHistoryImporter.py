@@ -14,13 +14,13 @@ try:
     from Database.Formatters.spotifyClient import Client
     from Database.db import (SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON, SKIP_THRESHOLD_MS,
                              looksLikeSpotifyTrackId)
-    from Database.utils import timeToInt, timeToIntUTC, parseError, convertToDatetime, getTimezone
+    from Database.utils import timeToInt, timeToIntUTC, parseError
     from Database.Spotify import Spotify
 except ModuleNotFoundError:
     from Formatters.spotifyClient import Client
     from db import (SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON, SKIP_THRESHOLD_MS,
                     looksLikeSpotifyTrackId)
-    from utils import timeToInt, timeToIntUTC, parseError, convertToDatetime, getTimezone
+    from utils import timeToInt, timeToIntUTC, parseError
     from Spotify import Spotify
 
 
@@ -236,7 +236,7 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
         dated 1969, where it sits in the streak calendar and the year list
         forever.
 
-        Read through timeToInt for the same reason coverage() does: a start is
+        Read through timeToInt because a start is
         not always a number here. The Musicolet path formats its synthetic
         stamps as strings, and a caller may pass a datetime.
 
@@ -718,47 +718,10 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
         denominator needs.
 
         No stats: this runs the same expansion staging will run, and passing the
-        import's dict would count every dropped row twice - the rule coverage()
-        below already follows for the same reason."""
+        import's dict would count every dropped row twice."""
         if exportType != "musicoletPremium":
             return len(parsedHistory)
         return len(self._expandMusicoletRows(parsedHistory))
-
-    def coverage(self, parsedHistory, exportType):
-        """(minStart, maxEnd, coveredYears) across every entry (skip-length
-        included) - the overwrite import deletes covered-year segments within
-        the span before re-importing. Years come from START timestamps so a
-        play straddling New Year doesn't spuriously cover the next year; the
-        offline_timestamp correction applies, widening the span to where
-        offline plays actually happened. None when the export is empty or
-        unrecognized - the caller must abort instead of deleting anything."""
-        entryFunctions = {
-            "spotifyAcountExport": (self._accountEntryTuple, lambda rows: rows),
-            "spotifyExtendedExport": (self._extendedEntryTuple, lambda rows: rows),
-            # No stats here on purpose: coverage() runs the same expansion over
-            # the same rows as staging does, separately, and passing the import's
-            # dict would count every dropped row twice.
-            "musicoletPremium": (self._musicoletEntryTuple, self._expandMusicoletRows),
-        }
-        if exportType not in entryFunctions:
-            return None
-        entryTuple, prepare = entryFunctions[exportType]
-        parsedItems = self._parseHistory(entryTuple, prepare(parsedHistory))
-        if not parsedItems:
-            return None
-
-        minStart = None
-        maxEnd = None
-        coveredYears = set()
-        for name, artist, startTimestamp, timePlayed, *_ in parsedItems:
-            startTs = timeToInt(startTimestamp)
-            endTs = startTs + timePlayed / 1000
-            minStart = startTs if minStart is None else min(minStart, startTs)
-            maxEnd = endTs if maxEnd is None else max(maxEnd, endTs)
-            # App timezone, matching how the dashboard buckets days/years -
-            # convertToDatetime's own default is UTC.
-            coveredYears.add(convertToDatetime(startTs, getTimezone()).year)
-        return minStart, maxEnd, coveredYears
 
     # Musicolet's CSV only carries an aggregate play count per track, not
     # individual play timestamps. Synthetic per-play timestamps are anchored

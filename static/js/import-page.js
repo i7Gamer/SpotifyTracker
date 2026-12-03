@@ -89,8 +89,9 @@
     importForm.addEventListener('submit', function (event) {
       var overwrite = document.getElementById('overwrite-range');
       if (overwrite && overwrite.checked && !confirm(
-        'This deletes ALL recorded plays in the years these files cover - including live-tracked and ' +
-        'manually added ones - then re-imports them fresh. This cannot be undone.\n\nContinue?'
+        'This deletes recorded plays and skips within the listening time range of each file, including live-tracked ' +
+        'and manually added ones. A single nearby match at a range edge may also be corrected. ' +
+        'This cannot be undone.\n\nContinue?'
       )) {
         event.preventDefault();
         return;

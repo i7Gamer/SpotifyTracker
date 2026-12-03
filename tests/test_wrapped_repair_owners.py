@@ -42,6 +42,10 @@ class TestWrappedRepairOwners(RepairPolicyCase):
     def _entry(trackId="focus", year=REPAIR_YEAR):
         return {"id": trackId, "playedAt": _ts(year), "timePlayed": PLAY_DURATION_MS, "playedFrom": None}
 
+    @staticmethod
+    def _applyOverwrite(db, staged, state):
+        return db._applyStagedBatch(staged, state, db._planOverwriteCoverage(staged), len(staged))
+
     def _applyOwner(self, db, owner, state=None, tracks=None, entries=None):
         state = state or _ImportRunState()
         tracks = tracks if tracks is not None else {"focus": self._real()}
@@ -54,8 +58,7 @@ class TestWrappedRepairOwners(RepairPolicyCase):
                                 True, state, False, lambda *args, **kwargs: None)
         else:
             staged = [((tracks, entries, len(entries), {}), "synthetic-content", "", True)]
-            success = db._applyStagedBatch(staged, state, None, None, set(), len(staged))
-            self.assertTrue(success)
+            self.assertTrue(self._applyOverwrite(db, staged, state))
         return state
 
     @staticmethod
@@ -142,31 +145,70 @@ class TestWrappedRepairOwners(RepairPolicyCase):
         self._plays(db, "carol", "final-member", _ts(REPAIR_YEAR))
         self._cacheYears(db, "carol", REPAIR_YEAR)
         state = _ImportRunState()
-        staged = [(({"focus": self._real()}, [], 0, {}), "one", "", False),
-                  (({"focus": self._real(album="final-album", artist="final-artist")}, [], 0, {}), "two", "", True)]
+        # The earlier file establishes coverage with a skip at the old
+        # play's timestamp. It removes the full listen from Wrapped but
+        # contributes no replacement listen, so this remains a removed-only
+        # year for Wrapped totals.
+        skip = {**self._entry("replacement", year=UNRELATED_YEAR), "timePlayed": 1_000, "isSkip": True}
+        first = {"replacement": self._real("replacement", "separate", "separate"), "focus": self._real()}
+        # Put the new focus plays in uncached years for this user so targeted
+        # repair and the earlier history scope each have distinct rows to clear.
+        staged = [((first, [skip, self._entry(year=REPAIR_YEAR + 1)], 2, {}), "one", "", False),
+                  (({"focus": self._real(album="final-album", artist="final-artist")},
+                    [self._entry(year=REPAIR_YEAR + 2)], 1, {}), "two", "", True)]
         with patch.object(db.repo, "deleteUserWrappedFromYear", side_effect=AssertionError("post-commit delete")):
-            self.assertTrue(db._applyStagedBatch(staged, state, _ts(UNRELATED_YEAR), _ts(UNRELATED_YEAR),
-                                                {UNRELATED_YEAR}, len(staged)))
+            self.assertTrue(self._applyOverwrite(db, staged, state))
+        earlierRows = db.repo.connection().execute(
+            "SELECT track_id, is_skip FROM plays WHERE username=? AND played_at=?",
+            (db.user, _ts(UNRELATED_YEAR))).fetchall()
+        self.assertEqual([tuple(row) for row in earlierRows], [("replacement", 1)])
         self.assertEqual(self._survivingYears(db), set())
         self.assertEqual((state.committedRepairResult.repaired, state.committedRepairResult.repairDeleted,
                           state.committedRepairResult.historyDeleted), (1, 2, 2))
         self.assertEqual(state.pendingRepairImpacts, [])
         self.assertEqual(db.repo.getWrappedInvalidationGeneration(), 1)
 
-    def test_empty_replacement_file_composes_timezone_history_with_another_files_repair(self):
+    def _timezoneBoundaryCase(self):
         db = self._case()
         db.tz = datetime.timezone(datetime.timedelta(hours=-2))
         boundary = datetime.datetime(REPAIR_YEAR, 1, 1, tzinfo=datetime.timezone.utc).timestamp()
         self._plays(db, db.user, "unrelated", boundary)
         self._cacheYears(db, db.user, REPAIR_YEAR - 1)
-        staged = [(None, "empty-replacement", "", False),
-                  (({"focus": self._real()}, [], 0, {}), "repair-only", "", True)]
+        return db, boundary
+
+    def test_replacement_file_composes_timezone_history_with_another_files_repair(self):
+        db, boundary = self._timezoneBoundaryCase()
+        replacement = {**self._entry("replacement"), "playedAt": boundary}
+        staged = [(None, "empty-file", "", False),
+                  (({"replacement": self._real("replacement", "separate", "separate")},
+                    [replacement], 1, {}), "replacement", "", False),
+                  (({"focus": self._real()}, [self._entry(year=REPAIR_YEAR + 1)], 1, {}), "repair", "", True)]
         state = _ImportRunState()
-        self.assertTrue(db._applyStagedBatch(staged, state, boundary, boundary, {REPAIR_YEAR}, len(staged)))
+
+        self.assertTrue(self._applyOverwrite(db, staged, state))
+
         self.assertIsNone(db.repo.getCachedWrapped(db.user, REPAIR_YEAR - 1))
         self.assertIsNotNone(db.repo.getCachedWrapped(db.user, UNRELATED_YEAR))
         self.assertEqual(state.committedRepairResult.historyDeleted, 2)
         self.assertEqual(db.repo.getWrappedInvalidationGeneration(), 1)
+        self.assertEqual([row[0] for row in db.repo.connection().execute(
+            "SELECT track_id FROM plays WHERE username=? AND played_at=?", (db.user, boundary))], ["replacement"])
+
+    def test_empty_file_does_not_widen_scope_when_another_file_repairs(self):
+        db, boundary = self._timezoneBoundaryCase()
+        staged = [(None, "empty-file", "", False),
+                  (({"focus": self._real()}, [self._entry(year=REPAIR_YEAR + 1)], 1, {}), "repair", "", True)]
+        state = _ImportRunState()
+
+        self.assertTrue(self._applyOverwrite(db, staged, state))
+
+        self.assertIsNotNone(db.repo.getCachedWrapped(db.user, REPAIR_YEAR - 1))
+        self.assertIsNotNone(db.repo.getCachedWrapped(db.user, UNRELATED_YEAR))
+        self.assertIsNotNone(db.repo.getCachedWrapped(db.user, REPAIR_YEAR))
+        self.assertEqual(state.committedRepairResult.historyDeleted, 0)
+        self.assertIsNone(db.repo.getCachedWrapped("bob", REPAIR_YEAR))
+        self.assertEqual([row[0] for row in db.repo.connection().execute(
+            "SELECT track_id FROM plays WHERE username=? AND played_at=?", (db.user, boundary))], ["unrelated"])
 
     def test_policy_and_commit_failures_roll_back_catalog_plays_cache_generation_and_state(self):
         failures = ("_expandWrappedRepairTracks", "_countWrappedRepairPlays", "_deleteCachedWrappedForTracks",
@@ -181,15 +223,16 @@ class TestWrappedRepairOwners(RepairPolicyCase):
                     before = self._snapshot(db)
                     limit = 0 if method == "_deleteAllWrapped" else wrappedQueries.WRAPPED_REPAIR_MAX_EXPANDED_TRACKS
                     with patch.object(wrappedQueries, "WRAPPED_REPAIR_MAX_EXPANDED_TRACKS", limit), \
-                         patch.object(db.repo, method, side_effect=sqlite3.OperationalError("synthetic failure")), \
+                         patch.object(db.repo, method, side_effect=sqlite3.OperationalError("synthetic failure")) as fault, \
                          patch("Database.database.logger.info") as log:
                         if owner == "overwrite":
-                            staged = [(({"focus": self._real()}, [self._entry()], 1, {}), "one", "", True)]
-                            self.assertFalse(db._applyStagedBatch(staged, state, _ts(UNRELATED_YEAR), _ts(UNRELATED_YEAR),
-                                                                 {UNRELATED_YEAR}, len(staged)))
+                            entries = [self._entry(year=UNRELATED_YEAR), self._entry()]
+                            staged = [(({"focus": self._real()}, entries, len(entries), {}), "one", "", True)]
+                            self.assertFalse(self._applyOverwrite(db, staged, state))
                         else:
                             with self.assertRaisesRegex(sqlite3.OperationalError, "synthetic failure"):
                                 self._applyOwner(db, owner, state)
+                        fault.assert_called()
                         self.assertFalse(any("Metadata repair committed" in str(call) for call in log.call_args_list))
                     self.assertEqual(self._snapshot(db), before)
                     self.assertFalse(db.repo.connection().in_transaction)

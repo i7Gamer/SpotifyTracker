@@ -622,30 +622,49 @@ class TestC4ExistingRowMetadata(_ImportTestBase):
         db = self._makeDb({}, [])
         self._seedExisting(db, extras={"platform": "old"})
         self._seedWrapped(db)
+        generation = db.repo.getWrappedInvalidationGeneration()
+        before = dict(self._singleRow(db, isSkip=0))
         state = _ImportRunState()
+
         trackX = normalizeTrackForTest(
             {"id": "track_x", "name": "Song X", "artists": [], "duration": 200000})
         trackY = normalizeTrackForTest(
             {"id": "track_y", "name": "Song Y", "artists": [], "duration": 200000})
         staged = [
             (({"track_x": trackX}, [_meta("track_x", 1000, timePlayed=5000,
-                                           playedFrom="playlist:new",
-                                           extras={"platform": "new"})], 1, {}),
+                                           playedFrom="playlist:first",
+                                           extras={"platform": "first"})], 1, {}),
              "first", "", False),
+            (({"track_x": trackX}, [_meta("track_x", 1000, timePlayed=5000,
+                                           playedFrom="playlist:enriched",
+                                           extras={"platform": "enriched"})], 1, {}),
+             "second", "", False),
             (({"track_y": trackY}, [_meta("track_y", 2000)], 1, {}),
-             "second", "", True),
+             "third", "", True),
         ]
 
-        def failingInsert(*args, **kwargs):
-            raise RuntimeError("synthetic deferred failure")
+        insert = db.repo.insertPlay
+        outcome = []
 
-        with patch.object(db.repo, "insertPlay", side_effect=failingInsert):
-            self.assertFalse(db._applyStagedBatch(staged, state, None, None, set(), 2))
+        def recordOrFail(username, trackId, *args, **kwargs):
+            if trackId == "track_y":
+                outcome.append(("reached-late-failure",))
+                raise RuntimeError("synthetic deferred failure")
+            inserted = insert(username, trackId, *args, **kwargs)
+            row = self._singleRow(db, isSkip=0)
+            outcome.append((trackId, inserted, row["played_from"], row["platform"]))
+            return inserted
 
-        row = self._singleRow(db, isSkip=0)
-        self.assertEqual(row["played_from"], "playlist:old")
-        self.assertEqual(row["platform"], "old")
-        self.assertEqual(len(self._playRows(db)), 1)
+        with patch.object(db.repo, "insertPlay", side_effect=recordOrFail):
+            self.assertFalse(db._applyStagedBatch(staged, state, db._planOverwriteCoverage(staged), len(staged)))
+
+        self.assertEqual(outcome, [
+            ("track_x", True, "playlist:first", "first"),
+            ("track_x", False, "playlist:enriched", "enriched"),
+            ("reached-late-failure",),
+        ])
+        self.assertEqual(dict(self._singleRow(db, isSkip=0)), before)
+        self.assertEqual(db.repo.getWrappedInvalidationGeneration(), generation)
         self.assertIsNotNone(db.repo.getCachedWrapped(db.user, 2024))
         self.assertFalse(db.repo.connection().in_transaction)
 

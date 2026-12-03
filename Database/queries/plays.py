@@ -408,6 +408,13 @@ class PlayQueries:
                 result[row["id"]] = same
         return result
 
+    def hasPlayAtTime(self, username: str, trackId: str, playedAt: float) -> bool:
+        """Check the exact unique key, whether stored as a play or a skip."""
+        return self._conn().execute(
+            "SELECT 1 FROM plays WHERE username=? AND track_id=? AND played_at=?",
+            (username, trackId, playedAt),
+        ).fetchone() is not None
+
     def getPlaysNearTime(self, username: str, trackId: str, playedAt: float, toleranceSeconds: float) -> list[dict]:
         """Return all plays for this exact track already existing for this user
         within toleranceSeconds of playedAt (inclusive both directions).

@@ -181,6 +181,11 @@ class _ImportRunState:
     def __init__(self):
         self.claimedRowIds: set[int] = set()      #< existing rows updated or confirmed identical by this run
         self.insertedPlayKeys: set[tuple] = set() #< (track_id, played_at) of rows inserted by this run
+        # A skip reconciled at a covered edge keeps its original timestamp.
+        # Subsequent exact duplicates in this batch must re-use that row.
+        self.overwriteSkipAliases: dict[tuple[str, float], tuple[int, float]] = {}
+        self.overwriteExactKeys: set[tuple[str, float]] = set()
+        self.overwriteClassifier: tuple[tuple[str, int], int] | None = None
         self.pendingRepairImpacts: list[TrackRepairImpact] = []
         self.committedRepairResult: WrappedRepairResult | None = None
         self.correctedYears: set[int] = set()     #< years to drop from Wrapped cache once a deferred-commit

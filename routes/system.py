@@ -181,7 +181,7 @@ def register(app, dashboard):
 
             Database.importHistoryBatch already writes a terminal row for every
             failure it can see - both batch paths end in one - so this only
-            fires for what escapes them: _computeCoveredRange runs before the
+            fires for what escapes them: the format preflight runs before the
             overwrite path's first try block, and the terminal writeProgress
             calls are themselves unguarded. Conditional on purpose: the batch's
             own message ("Imported 3/4 files (1 skipped)") says far more than
@@ -206,6 +206,13 @@ def register(app, dashboard):
                     # stuck import into an unraisable-exception warning and
                     # nothing more useful.
                     logger.exception("Could not release the import slot for user %s", username)
+                finally:
+                    # The progress guard also uses SQLite. Close the one-shot
+                    # worker's own connection after its last database access.
+                    try:
+                        db.repo.connectionManager.close()
+                    except Exception:
+                        logger.exception("Could not close the import database connection for user %s", username)
 
         thread = threading.Thread(target=_runImportBatch, daemon=True)
         thread.start()

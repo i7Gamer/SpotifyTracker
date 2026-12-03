@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:   # pragma: no cover
     from Database.database import _ImportRunState
 
+from bisect import bisect_right
+from dataclasses import dataclass
 import hashlib
+from math import inf, isfinite
 import sqlite3
 
 # Module-global names (LastfmClient, requests, Importer, logger, time, Path, ...)
@@ -23,6 +26,7 @@ import sqlite3
 # imported: database.py imports this file's mixin, so importing it back by name
 # made the cycle break whichever module was imported first (see Database/dbmodule.py).
 from Database.dbmodule import dbmod as _dbmod
+from Database.db import RESTRICTED_FALLBACK_REASON, SYNTHETIC_FALLBACK_REASON
 #< a direct import, unlike _dbmod above: Database.utils imports nothing but the
 #  standard library, so it cannot take part in the cycle _dbmod exists to break
 from Database.utils import flaskDebugEnabled
@@ -38,6 +42,39 @@ from Database.backfill_matching import BackfillPage
 # carry no track name and can never resolve, so treating them as retryable
 # would make overwrite import impossible for most real exports.
 RETRYABLE_DROP_STAT_KEYS = ("droppedTransient", "droppedUnexpected")
+ESTIMATED_DURATION_REASONS = (SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON)
+
+
+@dataclass(frozen=True, slots=True)
+class _ImportMatchTiming:
+    start: float
+    elapsedMs: int
+    catalogMs: int | None
+    subfloor: bool
+
+    @property
+    def end(self) -> float:
+        return self.start + self.elapsedMs / 1000
+
+    @property
+    def catalogSeconds(self) -> float:
+        return (self.catalogMs or 0) // 1000
+
+
+@dataclass(frozen=True, slots=True)
+class _OverwriteCoverage:
+    """Sorted, non-overlapping closed deletion ranges plus staged match timings."""
+    segments: tuple[tuple[float, float], ...]
+    years: frozenset[int]
+    byTrack: dict[str, list[_ImportMatchTiming]]
+    catalogMsByTrack: dict[str, int]
+
+    def segmentAt(self, timestamp: float) -> tuple[float, float] | None:
+        i = bisect_right(self.segments, (timestamp, inf)) - 1
+        return self.segments[i] if i >= 0 and timestamp <= self.segments[i][1] else None
+
+    def contains(self, timestamp: float) -> bool:
+        return self.segmentAt(timestamp) is not None
 
 
 def _exportContentHash(content) -> str:
@@ -93,16 +130,25 @@ class UnreadableImportEntriesError(ImportFailureCategory):
 
 
 class AmbiguousImportMatchError(ImportFailureCategory):
-    """An overwrite entry matched several existing rows and must abort."""
+    """An overwrite entry cannot safely be reconciled with existing history."""
 
 
-# Raised when an overwrite batch reaches an entry whose near-time lookup finds
-# several candidate rows (see _applyImportData). Keep this diagnostic static
-# because the direct import progress path can display it. Batch summaries use
-# the exception type, never this wording or interpolated upload contents.
+class ConflictingImportDurationError(ImportFailureCategory):
+    """Two staged versions of one exact overwrite key disagree about listening time."""
+
+
+# The diagnostic is logged; progress messages choose fixed text by exception type.
 AMBIGUOUS_MATCH_ABORT_MESSAGE = (
     "an uploaded entry matches several existing plays of the same track, so there is no single "
     "row it can safely correct and the play it describes cannot be restored")
+OVERWRITE_MATCH_CONFLICT_MESSAGE = (
+    "Overwrite import stopped: an uploaded entry could not be matched safely to existing history. "
+    "No changes were made. Check that the files cover both dates before retrying.")
+OVERWRITE_DURATION_CONFLICT_MESSAGE = (
+    "Overwrite import stopped: uploaded entries report different listening times for "
+    "the same track and timestamp. No changes were made. Check the files before retrying.")
+OVERWRITE_ERROR_MESSAGE = (
+    "Overwrite import aborted: no changes were applied, original data is intact. See the server log for details.")
 
 
 def _classifyImportFailureReason(e: Exception) -> str:
@@ -402,31 +448,37 @@ class ImportMixin:
 
         return stagedTracks, stagedPlays, total, importStats
 
-    def _claimNearbySkip(self, track_id, played_at, runState) -> dict | None:
-        """Claim the nearest existing skip row (is_skip=1) of this track
-        within SKIP_NEAR_TIME_TOLERANCE_SECONDS of played_at, if there is
-        one - the one physical event the live listener already recorded
-        for this entry. plays' UNIQUE constraint alone wasn't enough: the
-        two sources' played_at can differ by seconds (Spotify's
-        start-vs-end ambiguity), so one skip landed twice and inflated
-        skip counts.
-
-        Returns the claimed row when one exists (the entry is already
-        recorded; insert nothing), or None when there is nothing to claim.
-        Shared by the two callers that store an entry as a skip: the
-        sub-floor skip path (_applySkipEntry) and the real-play path once
-        it has found nothing to correct - see the dispatch comment in
-        _applyImportData for why they are two paths at all."""
-        nearbySkips = [
-            skip for skip in self.repo.getSkipsNearTime(
+    def _nearbySkips(self, track_id, played_at, runState):
+        return [
+            row for row in self.repo.getSkipsNearTime(
                 self.user, track_id, played_at, SKIP_NEAR_TIME_TOLERANCE_SECONDS)
-            # Rows this run wrote belong to other entries of the same
-            # export - two genuinely distinct skips must not collapse
-            # into one (same rule as the real-play path's near-time match).
-            if not runState.isOwnWrite(track_id, skip)
+            if not runState.isOwnWrite(track_id, row)
         ]
+
+    def _claimNearbySkip(self, track_id, played_at, runState,
+                         overwriteCoverage: _OverwriteCoverage | None = None,
+                         timing: _ImportMatchTiming | None = None) -> dict | None:
+        """Claim the closest same-track skip without moving it.
+
+        Overwrite additionally requires a safe, unambiguous match at the
+        segment edge. Append keeps its existing nearest-skip behavior.
+        """
+        key = (track_id, played_at)
+        if overwriteCoverage is not None and key in runState.overwriteExactKeys:
+            return None
+        if overwriteCoverage is not None and key in runState.overwriteSkipAliases:
+            # A second file may carry the same normalized skip. Re-use the
+            # chosen row, including any metadata the first file has enriched.
+            rowId, timestamp = runState.overwriteSkipAliases[key]
+            for row in self.repo.getSkipsNearTime(self.user, track_id, timestamp, 0):
+                if row["id"] == rowId:
+                    return row
+            raise AmbiguousImportMatchError("Previously claimed skip no longer exists")
+        nearbySkips = self._nearbySkips(track_id, played_at, runState)
         if not nearbySkips:
             return None
+        if overwriteCoverage is not None:
+            self._guardOverwriteMatches(overwriteCoverage, track_id, timing, nearbySkips, runState, skip=True)
         # Claim it, exactly as the real-play path does. An
         # unclaimed match stayed a candidate for every LATER
         # entry too, so a second genuine skip inside the same
@@ -436,10 +488,15 @@ class ImportMixin:
         # depend on the order the query returned them in.
         closest = min(nearbySkips, key=lambda skip: abs(skip["played_at"] - played_at))
         runState.claimedRowIds.add(closest["id"])
+        if overwriteCoverage is not None and closest["played_at"] != played_at:
+            if key in runState.insertedPlayKeys:
+                raise AmbiguousImportMatchError("Skip would duplicate an exact key already written by this import")
+            runState.overwriteSkipAliases[key] = (closest["id"], closest["played_at"])
         return closest
 
     def _applySkipEntry(self, track_id, played_at, time_played, extras, runState,
-                        playedFrom=None) -> tuple[int, int]:
+                        playedFrom=None, overwriteCoverage: _OverwriteCoverage | None = None,
+                        timing: _ImportMatchTiming | None = None) -> tuple[int, int]:
         """Sub-5s events (entry["isSkip"], the fixed import floor) never
         claim or correct a real play row - they match only against
         other skips (see _claimNearbySkip for why matching against
@@ -452,7 +509,7 @@ class ImportMixin:
         remains visible in the import summary."""
         extras = extras or {}
         extrasValues = [extras.get(column) for column in _dbmod.BEHAVIORAL_COLUMNS]
-        claimedSkip = self._claimNearbySkip(track_id, played_at, runState)
+        claimedSkip = self._claimNearbySkip(track_id, played_at, runState, overwriteCoverage, timing)
         if claimedSkip is not None:
             enriched = self._enrichMatchedPlay(claimedSkip, playedFrom, extras, extrasValues)
             return 0, int(enriched)
@@ -466,27 +523,77 @@ class ImportMixin:
             return 1, 0
         return 0, 0
 
-    def _nearTimeMatches(self, track_id, played_at, durationSeconds, runState):
-        """Existing play rows within (duration + 60s) tolerance of one import
-        entry - same logic as API backfill to handle potential overlap with
-        backfilled data where Spotify's played_at can be ambiguous (start or
-        end time)."""
+    def _matchingActualEnd(self, coverage, timing):
+        """Use actual listening duration at a segment's right edge, not the
+        catalog length (an old minute-precision export may be far shorter).
+        Include a clipped edge as a possible match, but don't authorize a
+        mutation there: the year fence below still decides.
+        """
+        segment = coverage.segmentAt(timing.start)
+        return timing.end if segment is not None and timing.end >= segment[1] else None
+
+    def _matchesPlayTime(self, candidate, start, catalogSeconds, actualEnd=None):
+        return (
+            abs(candidate - start) <= self.IMPORT_MATCH_START_WINDOW_SECONDS
+            or abs(candidate - (start + catalogSeconds)) <= self.IMPORT_MATCH_END_WINDOW_SECONDS
+            or (actualEnd is not None and 0 < candidate - actualEnd <= self.IMPORT_MATCH_END_WINDOW_SECONDS)
+        )
+
+    def _nearTimeMatches(self, track_id, played_at, durationSeconds, runState,
+                         overwriteCoverage=None, timing=None):
+        """Existing same-track plays near the start or expected end. Only
+        overwrite at an edge adds an actual-elapsed end comparison.
+        """
+        if overwriteCoverage is not None and (track_id, played_at) in runState.overwriteExactKeys:
+            return []  # the original exact row was deleted for replacement, not missing
         tolerance = durationSeconds + self.BACKFILL_INSERT_GUARD_EXTRA_SECONDS
-        raw_matches = self.repo.getPlaysNearTime(self.user, track_id, played_at, tolerance)
-        matches = []
-        for m in raw_matches:
-            # Rows this run already wrote belong to other import entries and
-            # are never candidates - otherwise a replay would "correct" the
-            # skip play inserted moments earlier instead of being recorded
-            # itself (see _ImportRunState).
-            if runState.isOwnWrite(track_id, m):
+        actualEnd = self._matchingActualEnd(overwriteCoverage, timing) if overwriteCoverage is not None else None
+        if actualEnd is not None:
+            tolerance = max(tolerance, actualEnd - played_at + self.IMPORT_MATCH_END_WINDOW_SECONDS)
+        return [
+            row for row in self.repo.getPlaysNearTime(self.user, track_id, played_at, tolerance)
+            if not runState.isOwnWrite(track_id, row)
+            and self._matchesPlayTime(row["played_at"], played_at, durationSeconds, actualEnd)
+        ]
+
+    def _guardOverwriteMatches(self, coverage, track_id, timing, candidates, runState, *, skip=False):
+        if len(candidates) != 1:
+            raise AmbiguousImportMatchError(AMBIGUOUS_MATCH_ABORT_MESSAGE)
+        candidate = candidates[0]["played_at"]
+        if coverage.contains(candidate):
+            return
+
+        # This is a surviving row, so require a close match at the specific
+        # segment edge owned by this entry. Do not widen SQL deletion, allow
+        # a leap into another year, or guess about an interior row.
+        start, end = coverage.segmentAt(timing.start)
+        atStart = timing.start == start and 0 < start - candidate <= self.IMPORT_MATCH_START_WINDOW_SECONDS
+        atEnd = timing.end == end and 0 < candidate - end <= self.IMPORT_MATCH_END_WINDOW_SECONDS
+        tz = _dbmod.getTimezone()
+        sameYear = (_dbmod.convertToDatetime(timing.start, tz).year
+                    == _dbmod.convertToDatetime(candidate, tz).year)
+        if not (sameYear and (atStart or atEnd)):
+            raise AmbiguousImportMatchError("Near-time row is outside the entry's safe segment edge")
+
+        # Do not let whichever file runs first consume a survivor that could
+        # match a different staged listen. Equal track/start keys are exact
+        # duplicates, not competing plays.
+        threshold, completion = runState.overwriteClassifier
+        for other in coverage.byTrack.get(track_id, ()):
+            if other.start == timing.start or (track_id, other.start) in runState.overwriteExactKeys:
                 continue
-            db_played_at = m["played_at"]
-            diff_start = abs(db_played_at - played_at)
-            diff_end = abs(db_played_at - (played_at + durationSeconds))
-            if diff_start <= self.IMPORT_MATCH_START_WINDOW_SECONDS or diff_end <= self.IMPORT_MATCH_END_WINDOW_SECONDS:
-                matches.append(m)
-        return matches
+            otherSkip = self.repo.computeIsSkip(other.elapsedMs, other.catalogMs,
+                                                threshold=threshold, completionPercent=completion)
+            if skip:
+                # A full entry never enters the skip matcher.
+                competing = otherSkip and abs(candidate - other.start) <= SKIP_NEAR_TIME_TOLERANCE_SECONDS
+            else:
+                # A subfloor entry that classifies as a skip never queries
+                # real rows. A higher-threshold skip can still correct one.
+                competing = not (other.subfloor and otherSkip) and self._matchesPlayTime(
+                    candidate, other.start, other.catalogSeconds, self._matchingActualEnd(coverage, other))
+            if competing:
+                raise AmbiguousImportMatchError("Multiple staged entries could claim the same surviving row")
 
     def _enrichMatchedPlay(self, existing_play, playedFrom, extras, extrasValues) -> bool:
         """Apply supplied context/behavioral values and report actual changes."""
@@ -503,16 +610,15 @@ class ImportMixin:
         return True
 
     def _reconcileSingleMatch(self, existing_play, track_id, played_at, time_played, isSkip,
-                              playedFrom, extras, extrasValues):
+                              playedFrom, extras, extrasValues, *, rejectCollision=False):
         """The apply loop's exactly-one-match arm: safe to update the
         existing row in place rather than insert a duplicate. Returns
         (updated, enriched, correctedYears, earliestTouchedTimestamp) -
         correctedYears is a set (0 or 2 entries) and earliestTouchedTimestamp
         is None unless updated, so the caller can fold either straight into
-        its running totals with set union / _minTimestamp. Never raises: a
-        played_at collision the near-time matcher couldn't see (see the
-        sqlite3.IntegrityError branch) is logged and reported as unchanged,
-        matching the original inline branch's `continue`."""
+        its running totals with set union / _minTimestamp. An exact-key
+        collision leaves Append unchanged but must abort an overwrite.
+        """
         data_differs = (
             existing_play["time_played"] != time_played or
             existing_play["played_at"] != played_at or
@@ -526,7 +632,9 @@ class ImportMixin:
             try:
                 self.repo.correctPlay(existing_play["id"], played_at, time_played,
                                        corrected_is_skip, playedFrom, extrasValues)
-            except sqlite3.IntegrityError:
+            except sqlite3.IntegrityError as e:
+                if rejectCollision:
+                    raise AmbiguousImportMatchError("Correcting a matching play collided with an existing row") from e
                 # Correcting played_at would collide with an existing
                 # (username, track_id, played_at) row the near-time
                 # matcher can't see - it filters is_skip=0, so a merged
@@ -576,7 +684,7 @@ class ImportMixin:
 
     def _applyImportData(self, stagedTracks, stagedPlays, importStats, total, exportedHistory,
                          progressPrefix, isFinalFile, hasPriorError, track_file_hash, runState,
-                         deferCommit, reportProgress):
+                         deferCommit, reportProgress, *, overwriteCoverage: _OverwriteCoverage | None = None):
         """Phase 2 of an import: write the staged tracks/plays to the database.
         Pure DB work (no network), so the write transaction it opens - and, in a
         deferCommit overwrite batch, the covered-range delete sharing that
@@ -586,6 +694,7 @@ class ImportMixin:
         # Rolled-back writes must not stay claimed in a batch-shared run state
         claimedRowIdsBefore = set(runState.claimedRowIds)
         insertedPlayKeysBefore = set(runState.insertedPlayKeys)
+        skipAliasesBefore = dict(runState.overwriteSkipAliases)
         pendingRepairImpactsBefore = list(runState.pendingRepairImpacts)
         correctedYearsBefore = set(runState.correctedYears)
         if not deferCommit:
@@ -593,6 +702,12 @@ class ImportMixin:
         try:
             conn = self._beginMetadataWrite()
             for track in stagedTracks.values():
+                if overwriteCoverage is not None:
+                    plannedMs = overwriteCoverage.catalogMsByTrack.get(track["id"])
+                    if plannedMs is not None and plannedMs != track.get("duration"):
+                        # Keep the saved duration consistent with the one used
+                        # to classify every play, without mutating a staged copy.
+                        track = {**track, "duration": plannedMs}
                 impact = self.repo.upsertTrack(track, created_reason=f"history_import (user: {self.user})")
                 if impact is not None:
                     runState.pendingRepairImpacts.append(impact)
@@ -610,12 +725,16 @@ class ImportMixin:
             earliestTouchedTimestamp = None
             # Fetch both classifier settings once for the whole batch so each
             # row's is_skip is computed without a per-row settings read.
-            skipThreshold = self.repo.getSkipThreshold()
-            completionPercent = self.repo.getCompletionCompletePercent()
+            skipThreshold, completionPercent = (
+                runState.overwriteClassifier if overwriteCoverage is not None
+                else (self.repo.getSkipThreshold(), self.repo.getCompletionCompletePercent()))
             for index, entry in enumerate(stagedPlays, start=1):
                 track_id = entry["id"]
                 played_at = entry["playedAt"]
                 time_played = entry["timePlayed"]
+                if overwriteCoverage is not None and not overwriteCoverage.contains(played_at):
+                    # insertPlay can update an existing exact key, too.
+                    raise ValueError("A staged play falls outside the overwrite plan.")
                 played_from = entry.get("playedFrom")
                 extras = entry.get("importExtras") or {}
                 extrasValues = [extras.get(column) for column in _dbmod.BEHAVIORAL_COLUMNS]
@@ -623,9 +742,18 @@ class ImportMixin:
                 track = stagedTracks.get(track_id)
                 #< staged tracks carry Client.formatTrack's "duration" key (ms)
                 trackDurationMs = track.get("duration") if track else None
+                if overwriteCoverage is not None:
+                    trackDurationMs = overwriteCoverage.catalogMsByTrack.get(track_id)
+                durationSeconds = (trackDurationMs or 0) // 1000
+                subfloor = bool(entry.get("isSkip"))
+                timing = (_ImportMatchTiming(played_at, time_played, trackDurationMs, subfloor)
+                          if overwriteCoverage is not None else None)
                 isSkip = self.repo.computeIsSkip(
                     time_played, trackDurationMs,
                     threshold=skipThreshold, completionPercent=completionPercent)
+                skipAlias = overwriteCoverage is not None and (track_id, played_at) in runState.overwriteSkipAliases
+                if skipAlias and not isSkip:
+                    raise AmbiguousImportMatchError("An exact key changes the classification of a matched skip")
 
                 # The classifier has to agree, not just the floor. Since 73e1a2c
                 # computeIsSkip caps its threshold at the completion boundary, so
@@ -654,20 +782,28 @@ class ImportMixin:
                 # a correction of a longer play still wins first. See
                 # _applySkipEntry for why a sub-5s event never claims or
                 # corrects a real play row.
-                if entry.get("isSkip") and isSkip:
+                # A previously claimed exact skip alias keeps the same stored
+                # row even if the second copy arrived via the above-floor path.
+                if skipAlias or (subfloor and isSkip):
                     skipsSaved, skipsEnriched = self._applySkipEntry(
                         track_id, played_at, time_played, entry.get("importExtras"), runState,
-                        playedFrom=played_from)
+                        playedFrom=played_from, overwriteCoverage=overwriteCoverage, timing=timing)
                     skipsSavedCount += skipsSaved
                     enrichedCount += skipsEnriched
                     continue
 
                 # Check if a play for this track already exists within (duration + 60s) tolerance -
                 # see _nearTimeMatches.
-                durationSeconds = (trackDurationMs or 0) // 1000
-                matches = self._nearTimeMatches(track_id, played_at, durationSeconds, runState)
+                matches = self._nearTimeMatches(
+                    track_id, played_at, durationSeconds, runState, overwriteCoverage, timing)
 
                 if matches:
+                    if overwriteCoverage is not None:
+                        if (track_id, played_at) in runState.insertedPlayKeys:
+                            raise AmbiguousImportMatchError("Play would duplicate an exact key already written by this import")
+                        if isSkip and self._nearbySkips(track_id, played_at, runState):
+                            raise AmbiguousImportMatchError("Both a play and a skip could match this entry")
+                        self._guardOverwriteMatches(overwriteCoverage, track_id, timing, matches, runState)
                     if len(matches) == 1:
                         # Exactly one match - safe to update if data differs.
                         # See _reconcileSingleMatch for the update/enrich/no-op
@@ -676,8 +812,10 @@ class ImportMixin:
                         runState.claimedRowIds.add(existing_play["id"])
                         updated, enriched, matchCorrectedYears, matchTouchedTimestamp = self._reconcileSingleMatch(
                             existing_play, track_id, played_at, time_played, isSkip,
-                            played_from, extras, extrasValues)
+                            played_from, extras, extrasValues, rejectCollision=overwriteCoverage is not None)
                         if updated:
+                            if overwriteCoverage is not None:
+                                runState.insertedPlayKeys.add((track_id, played_at))
                             updatedCount += 1
                             correctedYears |= matchCorrectedYears
                             earliestTouchedTimestamp = _minTimestamp(
@@ -688,17 +826,9 @@ class ImportMixin:
                     else:
                         # Multiple matches - ambiguous, skip to avoid wrong update
                         if deferCommit:
-                            # ...except in an overwrite batch, where skipping is
-                            # not the safe option it is above. This entry's own
-                            # row was already deleted with the covered range, so
-                            # the rows still visible are survivors from OUTSIDE
-                            # the span (just past its edges, or across an
-                            # uncovered-year boundary) - "already recorded" is
-                            # exactly what they are not. Skipping would drop the
-                            # play for good under a "complete" message. Abort
-                            # instead: the delete shares this transaction, so the
-                            # rollback restores the whole range. Same invariant as
-                            # the staging drop guards, one phase later.
+                            # Declining to apply a staged entry after the
+                            # overwrite delete is unsafe. Roll the batch back,
+                            # just as for an out-of-scope match.
                             _dbmod.logger.error(
                                 "Overwrite import for user %s: %d plays found within tolerance of an "
                                 "entry for track %s - aborting rather than dropping it",
@@ -724,7 +854,7 @@ class ImportMixin:
                 # the matcher: the duration-wide window above would swallow a
                 # genuine second abandon of the same track later in a session.
                 if isSkip:
-                    claimedSkip = self._claimNearbySkip(track_id, played_at, runState)
+                    claimedSkip = self._claimNearbySkip(track_id, played_at, runState, overwriteCoverage, timing)
                     if claimedSkip is not None:
                         if self._enrichMatchedPlay(claimedSkip, played_from, extras, extrasValues):
                             enrichedCount += 1
@@ -776,10 +906,12 @@ class ImportMixin:
             self.repo.rollbackQuietly()
             runState.claimedRowIds = claimedRowIdsBefore
             runState.insertedPlayKeys = insertedPlayKeysBefore
+            runState.overwriteSkipAliases = skipAliasesBefore
             runState.pendingRepairImpacts = pendingRepairImpactsBefore
             runState.correctedYears = correctedYearsBefore
             runState.committedRepairResult = None
-            self.writeProgress("failed", index, total, f"{progressPrefix}Import failed: {_dbmod.parseError(e)}", error=True)
+            if not deferCommit:
+                self.writeProgress("failed", index, total, f"{progressPrefix}Import failed: {_dbmod.parseError(e)}", error=True)
             raise
 
         # Reporting and legacy non-repair cache cleanup happen after the
@@ -823,7 +955,7 @@ class ImportMixin:
         - so AutoImporter can route each file to DONE/ or FAILED/ instead of
         assuming success.
 
-        overwriteRange=True: the covered-range delete (see _deleteCoveredRange)
+        overwriteRange=True: the uploaded-range delete
         and every file's import share ONE transaction - see
         _importHistoryBatchOverwriteLocked. A failure anywhere aborts the
         whole batch and rolls back everything, so either every file's data
@@ -980,7 +1112,7 @@ class ImportMixin:
         # undecodable and its plays are deleted with nothing to put them back,
         # under a completion line naming the two that did arrive.
         #
-        # Ahead of _computeCoveredRange rather than merely ahead of the delete:
+        # Ahead of _preflightOverwriteFiles rather than merely ahead of the delete:
         # the answer is already known, and parsing every file (and logging an
         # Importer into Spotify to do it) is work spent on a batch that cannot
         # run.
@@ -994,28 +1126,39 @@ class ImportMixin:
                                error=True)
             return ["failed"] * total
 
-        # Phase 0 - covered range (parse only, no DB, no lock). Detects an
-        # unrecognized/corrupt file before anything is deleted.
-        coverage = self._computeCoveredRange(fileContents)
-        if coverage is None:
+        # Phase 0: refuse unrecognized files before any Spotify session starts.
+        if not self._preflightOverwriteFiles(fileContents):
             self.writeProgress("failed", 0, total,
                                "Overwrite import aborted: unrecognized or corrupt export file - nothing was deleted",
                                error=True)
             return ["failed"] * total
-        minStart, maxEnd, coveredYears = coverage
 
         try:
-            runState, stagedFiles = self._stageAllFiles(fileContents, total)
+            runState, stagedFiles, knownCatalogMs = self._stageAllFiles(fileContents, total)
         except Exception as e:
-            self.writeProgress("failed", 0, total,
-                               f"Overwrite import aborted: no changes were applied, original data is intact - {_dbmod.parseError(e)}",
-                               error=True)
+            _dbmod.logger.error("Could not stage overwrite import: %s", _dbmod.parseError(e))
+            message = OVERWRITE_ERROR_MESSAGE
+            if isinstance(e, UnreadableImportEntriesError):
+                message = "Overwrite import aborted: an uploaded file could not be read, so no changes were made."
+            self.writeProgress("failed", 0, total, message, error=True)
             return ["failed"] * total
 
         if self._guardStagedDrops(stagedFiles, total):
             return ["failed"] * total
 
-        if not self._applyStagedBatch(stagedFiles, runState, minStart, maxEnd, coveredYears, total):
+        try:
+            coverage = self._planOverwriteCoverage(stagedFiles, knownCatalogMs)
+        except ConflictingImportDurationError as e:
+            _dbmod.logger.warning("Could not plan overwrite import: %s", _dbmod.parseError(e))
+            self.writeProgress("failed", 0, total, OVERWRITE_DURATION_CONFLICT_MESSAGE, error=True)
+            return ["failed"] * total
+        except (OverflowError, ValueError):
+            self.writeProgress("failed", 0, total,
+                               "Overwrite import aborted: the uploaded time ranges could not be determined - "
+                               "nothing was deleted, your data is unchanged.", error=True)
+            return ["failed"] * total
+
+        if not self._applyStagedBatch(stagedFiles, runState, coverage, total):
             return ["failed"] * total
 
         # Post-commit cleanup, OUTSIDE the try above: the commit is the point
@@ -1028,8 +1171,7 @@ class ImportMixin:
         # milestone recalc flag. Each loop is guarded on its own so a Wrapped
         # hiccup still lets the cover art queue.
         if runState.committedRepairResult is None:
-            rewrittenYears = self._wrappedYearsToInvalidate(minStart, maxEnd, coveredYears,
-                                                            runState.correctedYears)
+            rewrittenYears = self._wrappedYearsToInvalidate(coverage, runState.correctedYears)
             self._invalidateWrappedFromEarliestOf(rewrittenYears, "Overwrite import")
         for track in runState.pendingImageTracks.values():
             try:
@@ -1062,9 +1204,8 @@ class ImportMixin:
         "Fetching metadata" and 0% from the first lookup to the last, then
         jumped to complete.
 
-        Returns (runState, stagedFiles) - the SAME runState instance Phase 2
-        (_applyStagedBatch) must be given back: it accumulates claimed rows
-        and pending images across both phases, not staging alone. Raises on
+        Returns (runState, stagedFiles, knownCatalogMs), including the same
+        run state Phase 2 needs (_applyStagedBatch). Raises on
         any staging failure; the caller reports the abort (nothing was
         written yet, so "original data is intact" holds for every cause)."""
         runState = _dbmod._ImportRunState()
@@ -1072,6 +1213,11 @@ class ImportMixin:
         try:
             importer = self._withCookiesFile(lambda cookiesFile: _dbmod.Importer(cookiesFile=cookiesFile, email=self.email))
             knownTracks = self.repo.getAllTracks()   #< shared, grown per file below
+            knownCatalogMs = {
+                track["id"]: track["duration"] for track in knownTracks
+                if track.get("name") and track.get("created_reason") not in ESTIMATED_DURATION_REASONS
+                and (track.get("duration") or 0) > 0
+            }
             stagedFiles = []
             for index, content in enumerate(fileContents, start=1):
                 progressPrefix = f"File {index}/{total}: "
@@ -1084,7 +1230,7 @@ class ImportMixin:
                     # that replays the same track doesn't re-fetch it.
                     knownTracks.extend(staged[0].values())
                 stagedFiles.append((staged, content, progressPrefix, index == total))
-            return runState, stagedFiles
+            return runState, stagedFiles, knownCatalogMs
         finally:
             # Staging is the importer's last use - the phases below only touch
             # the staged rows. Release its TLS session (fresh per login, see
@@ -1093,14 +1239,9 @@ class ImportMixin:
                 importer.sp.close()
 
     def _guardStagedDrops(self, stagedFiles: list, total: int) -> bool:
-        """Phase 1b of the overwrite batch: the delete range covers every
-        play the files PARSED, but only the plays that survived staging get
-        re-inserted. A play dropped for a retryable reason (rate limit,
-        timeout, unexpected error) would therefore be deleted and never
-        replaced, inside the same transaction that makes the rest atomic -
-        permanent, silent loss of rows the listener or an earlier import had
-        already recorded. Abort while nothing has been deleted yet and let
-        the user re-run.
+        """A dropped play could fall between staged plays. We cannot safely
+        replace that file's range without it, so abort before deleting anything
+        and let the user re-run.
 
         Returns True when the batch must abort (the failure progress has
         already been written); False when it's safe to proceed to Phase 2."""
@@ -1125,7 +1266,7 @@ class ImportMixin:
             return True
         return False
 
-    def _applyStagedBatch(self, stagedFiles: list, runState, minStart, maxEnd, coveredYears, total: int) -> bool:
+    def _applyStagedBatch(self, stagedFiles: list, runState, coverage: _OverwriteCoverage, total: int) -> bool:
         """Phase 2 of the overwrite batch: ONE short transaction - delete the
         covered range, then apply every file's staged rows. No network here,
         so the write lock is held only for the local DB work. writeProgress
@@ -1143,10 +1284,23 @@ class ImportMixin:
         runState.committedRepairResult = None
         runState.pendingRepairImpacts.clear()
         try:
+            riskKeys = self._keysWithOutsideMatchWindow(coverage)
             self.writeProgress("running", 0, total, f"Overwrite: applying {total} file(s)")
             conn = self._beginMetadataWrite()
-            deletedPlays, deletedSkips, skippedYears = self._deletePlaysInCoveredRange(minStart, maxEnd, coveredYears)
-            message = f"Overwrite: staged deletion of {deletedPlays} plays and {deletedSkips} skip events in the covered range"
+            runState.overwriteClassifier = (self.repo.getSkipThreshold(), self.repo.getCompletionCompletePercent())
+            # Deletion would hide an existing exact row, making a different
+            # nearby survivor look like the only match. Check under the same
+            # writer lock wherever a staged entry could see an outside row.
+            runState.overwriteExactKeys = {
+                key for key in riskKeys if self.repo.hasPlayAtTime(self.user, *key)
+            }
+            deletedPlays = deletedSkips = 0
+            for start, end in coverage.segments:
+                deletedPlays += self.repo.deletePlaysInRange(self.user, start, end)
+                deletedSkips += self.repo.deleteSkipsInRange(self.user, start, end)
+            message = f"Overwrite: staged deletion of {deletedPlays} plays and {deletedSkips} skip events in the uploaded ranges"
+            gapYears = (range(min(coverage.years), max(coverage.years) + 1) if coverage.years else ())
+            skippedYears = [year for year in gapYears if year not in coverage.years]
             if skippedYears:
                 yearsText = ", ".join(str(year) for year in skippedYears)
                 message += f" ({yearsText} not covered by uploaded files - left untouched)"
@@ -1158,12 +1312,11 @@ class ImportMixin:
                 stagedTracks, stagedPlays, fileTotal, importStats = staged
                 self._applyImportData(stagedTracks, stagedPlays, importStats, fileTotal, content,
                                       progressPrefix, isFinalFile, False, True,
-                                      runState, True, noProgress)
+                                      runState, True, noProgress, overwriteCoverage=coverage)
 
             repairResult = None
             if runState.pendingRepairImpacts:
-                rewrittenYears = self._wrappedYearsToInvalidate(minStart, maxEnd, coveredYears,
-                                                                runState.correctedYears)
+                rewrittenYears = self._wrappedYearsToInvalidate(coverage, runState.correctedYears)
                 historyScopes = ((self.user, min(rewrittenYears)),) if rewrittenYears else ()
                 repairResult = self.repo._invalidateWrappedForRepairs(conn, runState.pendingRepairImpacts,
                                                                      historyScopes)
@@ -1181,13 +1334,18 @@ class ImportMixin:
             runState.correctedYears.clear()
             runState.claimedRowIds.clear()
             runState.insertedPlayKeys.clear()
+            runState.overwriteSkipAliases.clear()
+            runState.overwriteExactKeys.clear()
+            runState.overwriteClassifier = None
             _dbmod.logger.error("Overwrite import aborted after a failure - no changes were applied, "
-                        "original data is intact: %s", _dbmod.parseError(e))
-            self.writeProgress("failed", 0, total,
-                               f"Overwrite import aborted: no changes were applied, original data is intact - {_dbmod.parseError(e)}",
-                               error=True)
+                        "original data is intact: %s", _dbmod.parseError(e), exc_info=True)
+            message = (OVERWRITE_MATCH_CONFLICT_MESSAGE if isinstance(e, AmbiguousImportMatchError)
+                       else OVERWRITE_ERROR_MESSAGE)
+            self.writeProgress("failed", 0, total, message, error=True)
             return False
 
+        runState.overwriteExactKeys.clear()
+        runState.overwriteClassifier = None
         self._logCommittedMetadataRepair("overwrite", runState.committedRepairResult)
         return True
 
@@ -1205,46 +1363,118 @@ class ImportMixin:
                 totals[key] = totals.get(key, 0) + count
         return totals
 
-    def _computeCoveredRange(self, fileContents: list[str]) -> tuple | None:
-        """Parse every file (no DB writes, no lock, no Spotify session) and
-        return (minStart, maxEnd, coveredYears) for the overwrite delete: the
-        batch span [earliest entry, latest entry] and the union of covered
-        years (a year counts as covered only if some entry STARTS in it - see
-        Importer.coverage). Returns (None, None, set()) when the files cover
-        nothing (all valid-but-empty), or None when any file is unrecognized/
-        corrupt - the caller must abort WITHOUT deleting."""
-        # No cookiesFile: this pass calls _convertToList and coverage, and
-        # neither touches Importer.sp - the client is there for the metadata
-        # lookups (_searchForSong/_fetchTrackMeta), which belong to the staging
-        # phase. Handing one over ran a full spotapi login anyway, since
-        # Spotify.__init__ logs in whenever it is given a path: a TLSClient of
-        # its own, and a cookies file written to disk and deleted around it,
-        # per overwrite import, for a pass that is pure text parsing. Staging
-        # still builds its own WITH cookies (_importHistoryBatchOverwriteLocked
-        # Phase 1, which runs right after this) - that one needs them, and
-        # dropping them there instead would silently synthesize every track
-        # rather than look it up.
-        #
-        # Nothing to release afterwards either, which is why the close() this
-        # used to end with is gone: without a path Spotify.__init__ leaves
-        # user_auth False and never builds a session.
-        importer = _dbmod.Importer(email=self.email)
-        minStart = None
-        maxEnd = None
-        coveredYears: set[int] = set()
-        for content in fileContents:
-            parsedHistory, exportType = importer._convertToList(content)
-            if exportType == "None":
-                return None
-            fileCoverage = importer.coverage(parsedHistory, exportType)
-            if fileCoverage is None:
-                continue  #< a valid-but-empty export covers nothing
-            fileMin, fileMax, fileYears = fileCoverage
-            minStart = fileMin if minStart is None else min(minStart, fileMin)
-            maxEnd = fileMax if maxEnd is None else max(maxEnd, fileMax)
-            coveredYears |= fileYears
+    def _preflightOverwriteFiles(self, fileContents: list[str]) -> bool:
+        """Reject unknown formats before staging opens a Spotify session.
 
-        return minStart, maxEnd, coveredYears
+        This checks formats only. Rows a parser can read are not necessarily
+        history that will be imported (e.g. podcasts). Only staged plays may
+        establish a destructive range.
+        """
+        importer = _dbmod.Importer(email=self.email)
+        return all(importer._convertToList(content)[1] != "None" for content in fileContents)
+
+    @staticmethod
+    def _overwriteCatalogDurations(stagedFiles: list, knownCatalogMs: dict[str, int]) -> dict[str, int]:
+        """Pick one duration per track for the entire overwrite.
+
+        Original known catalog durations outrank staged observations. A staged
+        catalog duration also outranks estimated durations. With only fallback
+        metadata, the largest observed estimate is the best lower bound:
+        staging can grow the same fallback as it sees longer listens.
+        """
+        evidence: dict[str, tuple[bool, int]] = {}
+        for staged, *_ in stagedFiles:
+            if staged is None:
+                continue
+            for trackId, track in staged[0].items():
+                if trackId in knownCatalogMs:
+                    evidence[trackId] = (True, knownCatalogMs[trackId])
+                    continue
+                duration = track.get("duration") or 0
+                if duration > 0:
+                    actual = track.get("created_reason") not in ESTIMATED_DURATION_REASONS
+                    evidence[trackId] = max(evidence.get(trackId, (False, 0)), (actual, duration))
+        return {trackId: duration for trackId, (_, duration) in evidence.items()}
+
+    def _planOverwriteCoverage(self, stagedFiles: list,
+                               knownCatalogMs: dict[str, int] | None = None) -> _OverwriteCoverage:
+        """Combine each file's own span after staging; never bridge a gap
+        between files. A quiet gap within a covered year of a single file
+        is part of that file's replacement, but do not reach into a
+        calendar year with no starts from that file.
+        """
+        tz = _dbmod.getTimezone()
+        yearStarts: dict[int, float] = {}
+
+        def yearStartTs(year: int) -> float:
+            if year not in yearStarts:
+                yearStarts[year] = _dbmod.datetime.datetime(year, 1, 1, tzinfo=tz).timestamp()
+            return yearStarts[year]
+
+        catalogMsByTrack = self._overwriteCatalogDurations(stagedFiles, knownCatalogMs or {})
+        segments = []
+        coveredYears = set()
+        byTrack: dict[str, list[_ImportMatchTiming]] = {}
+        elapsedByKey: dict[tuple[str, float], int] = {}
+        for staged, *_ in stagedFiles:
+            if staged is None or not staged[1]:
+                continue
+            earliest = latest = None
+            years = set()
+            for entry in staged[1]:
+                start, elapsed, trackId = entry["playedAt"], entry["timePlayed"], entry["id"]
+                # Exact-key duplicates with different elapsed time cannot be
+                # reconciled safely in file order. Decide before deleting or
+                # updating any play; a later duplicate cannot shorten it.
+                if elapsedByKey.setdefault((trackId, start), elapsed) != elapsed:
+                    raise ConflictingImportDurationError("One Track ID and normalized start have conflicting elapsed times")
+                timing = _ImportMatchTiming(start, elapsed, catalogMsByTrack.get(trackId), bool(entry.get("isSkip")))
+                end = timing.end
+                if not isfinite(end) or end < start:
+                    raise ValueError("Invalid staged play range")
+                byTrack.setdefault(trackId, []).append(timing)
+                years.add(_dbmod.convertToDatetime(start, tz).year)
+                earliest = start if earliest is None else min(earliest, start)
+                latest = end if latest is None else max(latest, end)
+            coveredYears.update(years)
+            for year in years:
+                first = max(earliest, yearStartTs(year))
+                last = self._yearSegmentEnd(year, latest, yearStartTs)
+                if first > last:
+                    raise ValueError("Invalid covered year range")
+                segments.append((first, last))
+
+        merged = []
+        for start, end in sorted(segments):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return _OverwriteCoverage(tuple(merged), frozenset(coveredYears), byTrack, catalogMsByTrack)
+
+    def _keysWithOutsideMatchWindow(self, coverage: _OverwriteCoverage) -> set[tuple[str, float]]:
+        """Bound the indexed exact-key reads before the delete to entries
+        whose play or skip matcher could reach outside their own segment.
+        An interior entry can still have a match near the segment's edge.
+        """
+        keys = set()
+        startSlack = max(self.IMPORT_MATCH_START_WINDOW_SECONDS, SKIP_NEAR_TIME_TOLERANCE_SECONDS)
+        for trackId, timings in coverage.byTrack.items():
+            for timing in timings:
+                start = timing.start
+                segment = coverage.segmentAt(start)
+                if segment is None:
+                    continue  # the apply guard will abort if a staged key is outside the plan
+                low, high = segment
+                catalogEnd = start + timing.catalogSeconds
+                endSlack = self.IMPORT_MATCH_END_WINDOW_SECONDS
+                earliestPossibleMatch = min(start - startSlack, catalogEnd - endSlack)
+                latestPossibleMatch = max(start + startSlack, catalogEnd + endSlack)
+                if timing.end >= high:
+                    latestPossibleMatch = max(latestPossibleMatch, timing.end + endSlack)
+                if earliestPossibleMatch < low or latestPossibleMatch > high:
+                    keys.add((trackId, start))
+        return keys
 
     def _invalidateWrappedFromEarliestOf(self, rewrittenYears, whatCommitted: str) -> None:
         """Drop the cached Wrapped for the earliest year this import rewrote,
@@ -1261,10 +1491,9 @@ class ImportMixin:
         never notices and the wrong lists survive until something else drops
         the row.
 
-        This deliberately reaches past the gap years _wrappedYearsToInvalidate
-        protects. That narrowing is still right for what it answers - which
-        years the delete rewrote, and therefore which plays exist - but a gap
-        year's DISCOVERIES really can change when a year before it does.
+        This deliberately reaches past years with no coverage: their plays
+        stay unchanged, but their DISCOVERIES can change when an earlier year
+        is overwritten.
 
         Forwards only: a first listen can move within or after the year the new
         play lands in, never before it.
@@ -1284,64 +1513,19 @@ class ImportMixin:
                                   "failed (those years may show stale data until recalculated): %s",
                                   whatCommitted, earliestYear, _dbmod.parseError(e))
 
-    def _wrappedYearsToInvalidate(self, minStart, maxEnd, coveredYears, correctedYears) -> set:
-        """Which years' cached Wrapped this overwrite may have moved.
+    def _wrappedYearsToInvalidate(self, coverage: _OverwriteCoverage, correctedYears) -> set:
+        """Bucket the same segments the delete used in the user's timezone.
 
-        Three year notions meet here, and two of them are counted in different
-        timezones on purpose:
-
-        - `coveredYears` and the delete segments beside it are bucketed in the
-          INSTANCE zone, matching Importer.coverage - that is what makes the
-          segments line up with the files' own coverage.
-        - `correctedYears` is bucketed in the USER's zone, because that is the
-          zone a Wrapped year is defined in (see _computeAvailableYears, which
-          reads db.tz).
-
-        A user whose timezone differs from the instance's - `refreshSettings`
-        lets them - can therefore have a play that Importer.coverage calls year
-        N while their Wrapped calls it N+1, so passing covered years straight to
-        a user-keyed cache could drop the wrong year and leave the right one
-        stale.
-
-        So each covered year's SEGMENT is re-bucketed in the user's zone and
-        unioned in rather than substituted. Widening is safe in a way that
-        switching is not: an extra year here costs one recomputation of a cache
-        that is rebuilt on demand, while a missed year shows stale numbers.
-        Nothing about which PLAYS get deleted is affected - that decision is
-        made and committed above.
-
-        Per covered year rather than across the whole span, because a span can
-        contain years no file covers - upload 2018 and 2021 and the years
-        between are not touched at all. _deletePlaysInCoveredRange protects them
-        by design and reports them as skippedYears, so invalidating their cache
-        would contradict the delete this is following, and cost a full-year
-        recomputation on the next request thread to ask for one (the wrapped
-        cache miss recalculates synchronously).
-
-        Only each segment's two ENDS are converted: year() is monotonic in time,
-        so no play inside a segment can fall outside the years its endpoints
-        land in.
+        The coverage years use the instance zone; Wrapped uses the user's
+        zone. Keep both for invalidation, where an extra year is harmless but
+        a missed year would show stale totals. Cross-year discoveries are
+        invalidated separately from the earliest affected year onward.
         """
-        years = set(coveredYears) | set(correctedYears)
-        if minStart is None or maxEnd is None:
-            return years
-
-        # The instance zone, matching the delete's segmentation exactly - the
-        # segments below have to be the same ones whose plays were removed.
-        instanceTz = _dbmod.getTimezone()
-
-        def yearStartTs(year: int) -> float:
-            return _dbmod.datetime.datetime(year, 1, 1, tzinfo=instanceTz).timestamp()
-
-        def usersYear(timestamp: float) -> int:
-            return _dbmod.convertToDatetime(timestamp, tz=self.tz).year
-
-        for year in sorted(coveredYears):
-            segmentStart = max(yearStartTs(year), minStart)
-            segmentEnd = self._yearSegmentEnd(year, maxEnd, yearStartTs)
-            if segmentStart > segmentEnd:
-                continue   #< a covered year the batch span does not actually reach
-            years.update(range(usersYear(segmentStart), usersYear(segmentEnd) + 1))
+        years = set(coverage.years) | set(correctedYears)
+        for start, end in coverage.segments:
+            first = _dbmod.convertToDatetime(start, tz=self.tz).year
+            last = _dbmod.convertToDatetime(end, tz=self.tz).year
+            years.update(range(first, last + 1))
         return years
 
     def _yearSegmentEnd(self, year: int, maxEnd: float, yearStartTs) -> float:
@@ -1359,37 +1543,3 @@ class ImportMixin:
         if year >= _dbmod.datetime.datetime.max.year:
             return maxEnd
         return min(yearStartTs(year + 1) - self.YEAR_SEGMENT_BOUNDARY_EPSILON_SECONDS, maxEnd)
-
-    def _deletePlaysInCoveredRange(self, minStart, maxEnd, coveredYears) -> tuple[int, int, list[int]]:
-        """Delete this user's plays and skips in each covered year's segment of
-        [minStart, maxEnd]. Years inside the span that no file covers (missing
-        files) are left untouched and returned as skippedYears. Does NOT commit
-        and does NOT touch the Wrapped cache - runs inside the overwrite batch's
-        single transaction, so the caller commits and invalidates Wrapped once
-        the whole batch succeeds. Returns (deletedPlays, deletedSkips,
-        skippedYears); an empty covered range deletes nothing."""
-        if minStart is None:
-            return 0, 0, []
-
-        # Same timezone as Importer.coverage's year bucketing, so segments
-        # line up exactly with the covered-years set.
-        tz = _dbmod.getTimezone()
-
-        def yearStartTs(year: int) -> float:
-            return _dbmod.datetime.datetime(year, 1, 1, tzinfo=tz).timestamp()
-
-        deletedPlays = 0
-        deletedSkips = 0
-        skippedYears: list[int] = []
-        firstYear = _dbmod.convertToDatetime(minStart, tz).year
-        lastYear = _dbmod.convertToDatetime(maxEnd, tz).year
-        for year in range(firstYear, lastYear + 1):
-            if year not in coveredYears:
-                skippedYears.append(year)
-                continue
-            segmentStart = max(yearStartTs(year), minStart)
-            segmentEnd = self._yearSegmentEnd(year, maxEnd, yearStartTs)
-            deletedPlays += self.repo.deletePlaysInRange(self.user, segmentStart, segmentEnd)
-            deletedSkips += self.repo.deleteSkipsInRange(self.user, segmentStart, segmentEnd)
-
-        return deletedPlays, deletedSkips, skippedYears
