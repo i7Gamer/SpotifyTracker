@@ -188,14 +188,30 @@ class BackupWorker(WorkerTelemetryMixin):
     def isEnabled(self) -> bool:
         return self.intervalHours > 0 and self.retentionCount > 0
 
-    def _backupFiles(self) -> list[Path]:
-        """Existing snapshots, oldest first (timestamped names sort
-        chronologically). Only files this worker created are considered -
-        a user's own manual copies in the same folder are never touched."""
+    def _snapshotFiles(self, suffix: str) -> list[Path]:
+        """Snapshots with exactly the worker's filename format, oldest first.
+
+        A shared prefix alone doesn't make a file ours: an operator may add
+        a label to a copy they want to retain. A round-trip also rejects
+        variable-width fields that strptime accepts but we never write.
+        """
         if not self.backupDir.exists():
             return []
-        return sorted(p for p in self.backupDir.iterdir()
-                      if p.is_file() and p.name.startswith(BACKUP_FILENAME_PREFIX) and p.suffix == ".db")
+        files = []
+        for path in self.backupDir.iterdir():
+            if path.suffix != suffix or not path.name.startswith(BACKUP_FILENAME_PREFIX) or not path.is_file():
+                continue
+            stamp = self._stampOf(path)
+            try:
+                moment = datetime.datetime.strptime(stamp, BACKUP_TIMESTAMP_FORMAT)
+            except ValueError:
+                continue
+            if moment.strftime(BACKUP_TIMESTAMP_FORMAT) == stamp:
+                files.append(path)
+        return sorted(files)
+
+    def _backupFiles(self) -> list[Path]:
+        return self._snapshotFiles(".db")
 
     def _newestBackupFile(self) -> Path | None:
         files = self._backupFiles()
@@ -253,7 +269,7 @@ class BackupWorker(WorkerTelemetryMixin):
         # Sweep any .partial left by a process that died mid-backup: rotation
         # only ever looks at *.db, so these would otherwise accumulate forever
         # (each a full multi-GB copy).
-        for stalePartial in self.backupDir.glob(f"{BACKUP_FILENAME_PREFIX}*.partial"):
+        for stalePartial in self._snapshotFiles(".partial"):
             stalePartial.unlink(missing_ok=True)
 
         # In the instance's configured zone, not the C runtime's local time -
@@ -337,13 +353,7 @@ class BackupWorker(WorkerTelemetryMixin):
         newestStamp = self._stampOf(newest)
         if stamp > newestStamp:
             return stamp
-        try:
-            newestMoment = datetime.datetime.strptime(newestStamp, BACKUP_TIMESTAMP_FORMAT)
-        except ValueError:
-            #< a hand-renamed file this cannot read; nothing better than the
-            #  wall clock is available, and _rotate's justWritten guard below
-            #  still keeps this run's own snapshot
-            return stamp
+        newestMoment = datetime.datetime.strptime(newestStamp, BACKUP_TIMESTAMP_FORMAT)
         return (newestMoment + datetime.timedelta(seconds=BACKUP_STAMP_MIN_STEP_SECONDS)
                 ).strftime(BACKUP_TIMESTAMP_FORMAT)
 
@@ -359,9 +369,8 @@ class BackupWorker(WorkerTelemetryMixin):
             # Belt and braces behind _nextBackupStamp: that makes this run's
             # snapshot the newest name, so it cannot reach this slice - but
             # "never delete the copy you just took" is the property that
-            # actually matters, and it should not rest on the naming alone
-            # (see the unparseable-name fallback above). Skipped here rather
-            # than filtered out of `files`, which would have excluded it from
+            # actually matters, and it should not rest on the naming alone.
+            # Skipped here rather than filtered out of `files`, which would have excluded it from
             # the retention COUNT too and kept one snapshot too many.
             if justWritten is not None and stale == justWritten:
                 continue
