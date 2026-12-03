@@ -60,6 +60,11 @@ class _ImportMatchTiming:
     def catalogSeconds(self) -> float:
         return (self.catalogMs or 0) // 1000
 
+    def actualEndForRightEdge(self, rightEdge: float) -> float | None:
+        """Discovery includes an elapsed end past a clipped year edge."""
+        end = self.end
+        return end if end >= rightEdge else None
+
 
 @dataclass(frozen=True, slots=True)
 class _OverwriteCoverage:
@@ -536,7 +541,7 @@ class ImportMixin:
         mutation there: the year fence below still decides.
         """
         segment = coverage.segmentAt(timing.start)
-        return timing.end if segment is not None and timing.end >= segment[1] else None
+        return timing.actualEndForRightEdge(segment[1]) if segment is not None else None
 
     def _matchesPlayTime(self, candidate, start, catalogSeconds, actualEnd=None):
         return (
@@ -1476,8 +1481,9 @@ class ImportMixin:
                 endSlack = self.IMPORT_MATCH_END_WINDOW_SECONDS
                 earliestPossibleMatch = min(start - startSlack, catalogEnd - endSlack)
                 latestPossibleMatch = max(start + startSlack, catalogEnd + endSlack)
-                if timing.end >= high:
-                    latestPossibleMatch = max(latestPossibleMatch, timing.end + endSlack)
+                actualEnd = timing.actualEndForRightEdge(high)
+                if actualEnd is not None:
+                    latestPossibleMatch = max(latestPossibleMatch, actualEnd + endSlack)
                 if earliestPossibleMatch < low or latestPossibleMatch > high:
                     keys.add((trackId, start))
         return keys

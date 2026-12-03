@@ -316,6 +316,49 @@ class TestOverwriteFileCoverage(DatabaseTestCase, AppTestCase):
         self.assertEqual(byId[live["id"]]["played_at"], start)
         self.assertEqual(tuple(byId[distinct["id"]]), tuple(distinct))
 
+    def test_edge_match_includes_its_window_limit_but_not_the_next_second(self):
+        start, elapsed = _ts(2), 20_000
+        for rightEdge in (False, True):
+            with self.subTest(rightEdge=rightEdge):
+                db = self._makeDb({"repeat": self._repeatTrack()}, [])
+                if rightEdge:
+                    # The known track is 200s, so this is the actual elapsed
+                    # end window, not the catalog-duration window.
+                    limit = start + elapsed // 1_000 + db.IMPORT_MATCH_END_WINDOW_SECONDS
+                    nearby, distinct = limit, limit + 1
+                else:
+                    limit = start - db.IMPORT_MATCH_START_WINDOW_SECONDS
+                    nearby, distinct = limit, limit - 1
+                match = self._seedLive(db, nearby, elapsed)
+                protected = self._seedLive(db, distinct, elapsed)
+
+                self._submitJson(db, [_entry("repeat", start, elapsed)])
+
+                self.assertEqual(db.readProgress()["status"], "complete")
+                byId = {row["id"]: row for row in self._rows(db)}
+                self.assertEqual(set(byId), {match["id"], protected["id"]})
+                self.assertEqual(byId[match["id"]]["played_at"], start)
+                self.assertEqual(tuple(byId[protected["id"]]), tuple(protected))
+
+    def test_actual_end_window_detects_but_never_moves_a_row_across_a_clipped_year(self):
+        midnight = _ts(1, day=1, hour=0, year=2021)
+        start, elapsed = midnight - 20, 40_000
+        db = self._makeDb({"repeat": self._repeatTrack()}, [
+            {"id": "stale-covered", "playedAt": start + 1, "timePlayed": 30_000},
+        ])
+        # The elapsed end is after midnight, but only a 2020 start was
+        # uploaded. Candidate discovery still sees this 2021 row via that
+        # elapsed end; admitting the match or silently inserting duplicates
+        # are both wrong. The failed match must also undo the covered delete.
+        self._seedLive(db, midnight + 30, elapsed)
+        before = [tuple(row) for row in self._rows(db)]
+
+        self._submitJson(db, [_entry("repeat", start, elapsed)])
+
+        self.assertEqual(db.readProgress()["status"], "failed")
+        self.assertIn("could not be matched safely", db.readProgress()["message"])
+        self.assertEqual([tuple(row) for row in self._rows(db)], before)
+
     def test_minute_precision_account_file_matches_actual_end_without_duplication(self):
         end, actualMs = _ts(2), 20_000
         db = self._makeDb({"repeat": self._repeatTrack()}, [])
