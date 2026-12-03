@@ -1,6 +1,6 @@
 """Overwrite imports: delete the user's plays/skips in the covered-year
-segments of the uploaded files' span (missing years protected), bypass the
-already-imported hash gate, clear cached Wrapped for covered years - all in
+segments of each file's own span (missing ranges protected), bypass the
+already-imported hash gate, invalidate affected Wrapped caches - all in
 ONE transaction shared with every file's import, committed once at the very
 end. A failure anywhere (an unrecognized file, the delete pass itself, or any
 single file's import) rolls back everything and aborts the batch, so the
@@ -33,9 +33,14 @@ def _meta(trackId, playedAt, timePlayed=60000):
     return track
 
 
+def _span(trackId, first, last, *extra):
+    """Staged plays delimiting real bounds; older fixtures mocked a range
+    that their supplied rows didn't actually cover."""
+    return iter((_meta(f"{trackId}-first", first), *extra, _meta(f"{trackId}-last", last)))
+
+
 class _OverwriteTestBase(DatabaseTestCase):
-    """Mocked importer with per-file coverage: fileSpecs maps content ->
-    (coverage tuple or None, generator factory)."""
+    """Mocked importer: fileSpecs maps content to its staged-play generator."""
 
     def _mockImporter(self, fileSpecs):
         importer = MagicMock()
@@ -45,18 +50,12 @@ class _OverwriteTestBase(DatabaseTestCase):
                 return [], "None"
             return [{}], "spotifyExtendedExport"
 
-        def coverage(parsedHistory, exportType):
-            # Called once per file in the pre-pass, in upload order
-            return next(coverageResults)
-
-        coverageResults = iter([fileSpecs[c][0] for c in fileSpecs])
         importer._convertToList.side_effect = convertToList
         #< the progress denominator _stageImportData asks the importer for:
         #  a count of PLAYS, which is len(parsed) for every non-Musicolet
         #  format (see Importer.expectedEntryCount)
         importer.expectedEntryCount.side_effect = lambda parsed, exportType: len(parsed)
-        importer.coverage.side_effect = coverage
-        importer.importHistory.side_effect = [spec[1]() for spec in fileSpecs.values()]
+        importer.importHistory.side_effect = [spec() for spec in fileSpecs.values()]
         return importer
 
     def _runBatch(self, db, fileSpecs, overwriteRange=True):
@@ -81,10 +80,8 @@ class TestOverwriteDeletesCoveredRange(_OverwriteTestBase):
         db.repo.commit()
 
         fileSpecs = {
-            "file 2018": ((_ts(2018, 2), _ts(2018, 11), {2018}),
-                          lambda: iter([_meta("new18", _ts(2018, 3))])),
-            "file 2019": ((_ts(2019, 1, 5), _ts(2019, 12, 20), {2019}),
-                          lambda: iter([_meta("new19", _ts(2019, 4))])),
+            "file 2018": lambda: _span("r18", _ts(2018, 2), _ts(2018, 11), _meta("new18", _ts(2018, 3))),
+            "file 2019": lambda: _span("r19", _ts(2019, 2), _ts(2019, 11), _meta("new19", _ts(2019, 4))),
         }
         outcomes = self._runBatch(db, fileSpecs)
 
@@ -99,19 +96,17 @@ class TestOverwriteDeletesCoveredRange(_OverwriteTestBase):
         self.assertEqual(skipCount, 0)           #< covered-range skips wiped too
 
     def test_gap_inside_a_covered_year_is_wiped_too(self):
-        """The export is Spotify's complete record for a covered year - a
-        quiet mid-year gap holds no legitimate Spotify data, so stale rows
-        there must go."""
+        """Overwrite still replaces a quiet gap within one uploaded file's
+        span, unlike a gap between distinct uploaded files."""
         db = self._makeDb({}, [
             {"id": "gapPlay", "playedAt": _ts(2019, 6, 15), "timePlayed": 60000},
         ])
         fileSpecs = {
-            "file 2019": ((_ts(2019, 1, 15), _ts(2019, 12, 15), {2019}),
-                          lambda: iter([])),
+            "file 2019": lambda: _span("r19", _ts(2019, 1, 15), _ts(2019, 12, 15)),
         }
         self._runBatch(db, fileSpecs)
 
-        self.assertEqual(self._playedAts(db), [])
+        self.assertEqual(self._playedAts(db), [_ts(2019, 1, 15), _ts(2019, 12, 15)])
 
     def test_missing_years_inside_the_span_are_protected(self):
         db = self._makeDb({}, [
@@ -121,8 +116,8 @@ class TestOverwriteDeletesCoveredRange(_OverwriteTestBase):
             {"id": "old21", "playedAt": _ts(2021), "timePlayed": 60000},
         ])
         fileSpecs = {
-            "file 2018": ((_ts(2018, 2), _ts(2018, 11), {2018}), lambda: iter([])),
-            "file 2021": ((_ts(2021, 2), _ts(2021, 11), {2021}), lambda: iter([])),
+            "file 2018": lambda: _span("r18", _ts(2018, 2), _ts(2018, 11)),
+            "file 2021": lambda: _span("r21", _ts(2021, 2), _ts(2021, 11)),
         }
         with self.assertLogs("Database.database", level="INFO") as logCapture:
             self._runBatch(db, fileSpecs)
@@ -143,13 +138,13 @@ class TestOverwriteDeletesCoveredRange(_OverwriteTestBase):
         db = self._makeDb({}, [
             {"id": "boundary", "playedAt": nextYearMidnight, "timePlayed": 60000},
         ])
+        start = nextYearMidnight - 30
         fileSpecs = {
-            "file 2019": ((_ts(2019, 1, 5), nextYearMidnight + 120, {2019}),
-                          lambda: iter([])),
+            "file 2019": lambda: iter([_meta("last-of-year", start, timePlayed=120_000)]),
         }
         self._runBatch(db, fileSpecs)
 
-        self.assertEqual(self._playedAts(db), [nextYearMidnight])
+        self.assertEqual(self._playedAts(db), [start, nextYearMidnight])
 
 
 class TestOverwriteAtTheEndOfRepresentableTime(_OverwriteTestBase):
@@ -169,8 +164,7 @@ class TestOverwriteAtTheEndOfRepresentableTime(_OverwriteTestBase):
             {"id": "old9999", "playedAt": _ts(9999, 6), "timePlayed": 60000},
         ])
         fileSpecs = {
-            "far future": ((_ts(9999, 2), _ts(9999, 11), {9999}),
-                           lambda: iter([_meta("new9999", _ts(9999, 3))])),
+            "far future": lambda: _span("r9999", _ts(9999, 2), _ts(9999, 11), _meta("new9999", _ts(9999, 3))),
         }
 
         outcomes = self._runBatch(db, fileSpecs)
@@ -185,17 +179,19 @@ class TestOverwriteAtTheEndOfRepresentableTime(_OverwriteTestBase):
         ordinary year in the same batch keeps segmenting on its own boundary,
         so a play in an uncovered year between them still survives."""
         db = self._makeDb({}, [
-            {"id": "keep9998", "playedAt": _ts(9998, 6), "timePlayed": 60000},
+            {"id": "keep9998", "playedAt": _ts(9998, 1, 1, 0), "timePlayed": 60000},
             {"id": "wipe9999", "playedAt": _ts(9999, 6), "timePlayed": 60000},
         ])
+        edge = _ts(9998, 1, 1, 0)
         fileSpecs = {
-            "far future": ((_ts(9998, 2), _ts(9999, 11), {9999}), lambda: iter([])),
+            "far future": lambda: _span("r9999", _ts(9999, 2), _ts(9999, 11),
+                                        _meta("cross9997", edge - 30, timePlayed=120_000)),
         }
 
         self._runBatch(db, fileSpecs)
 
         playedAts = self._playedAts(db)
-        self.assertIn(_ts(9998, 6), playedAts)      #< 9998 is inside the span but uncovered
+        self.assertIn(edge, playedAts)      #< 9998 is inside the span but uncovered
         self.assertNotIn(_ts(9999, 6), playedAts)
 
 
@@ -207,8 +203,7 @@ class TestOverwriteGating(_OverwriteTestBase):
         db.repo.commit()
 
         fileSpecs = {
-            content: ((_ts(2019, 2), _ts(2019, 11), {2019}),
-                      lambda: iter([_meta("new19", _ts(2019, 4))])),
+            content: lambda: iter([_meta("new19", _ts(2019, 4))]),
         }
         outcomes = self._runBatch(db, fileSpecs)
 
@@ -222,8 +217,7 @@ class TestOverwriteGating(_OverwriteTestBase):
         db.repo.commit()
 
         fileSpecs = {
-            content: ((_ts(2019, 2), _ts(2019, 11), {2019}),
-                      lambda: iter([_meta("new19", _ts(2019, 4))])),
+            content: lambda: iter([_meta("new19", _ts(2019, 4))]),
         }
         outcomes = self._runBatch(db, fileSpecs, overwriteRange=False)
 
@@ -246,7 +240,6 @@ class TestOverwriteGating(_OverwriteTestBase):
         #  a count of PLAYS, which is len(parsed) for every non-Musicolet
         #  format (see Importer.expectedEntryCount)
         importer.expectedEntryCount.side_effect = lambda parsed, exportType: len(parsed)
-        importer.coverage.return_value = (_ts(2019, 2), _ts(2019, 11), {2019})
 
         with patch("Database.database.Importer", return_value=importer):
             outcomes = db.importHistoryBatch(["good file", "corrupt file"], overwriteRange=True)
@@ -256,10 +249,8 @@ class TestOverwriteGating(_OverwriteTestBase):
         importer.importHistory.assert_not_called()
         self.assertEqual(db.readProgress()["status"], "failed")
 
-    def test_file_failure_rolls_back_delete_and_earlier_files_in_the_batch(self):
-        """Atomicity: file 1 succeeds (staged, uncommitted) and file 2 raises
-        mid-import - the whole transaction must roll back, so both the delete
-        and file 1's staged insert vanish along with file 2's failure."""
+    def test_a_later_staging_failure_leaves_every_original_play_intact(self):
+        """File 1 stages successfully and file 2 raises before any delete."""
         db = self._makeDb({}, [
             {"id": "old18", "playedAt": _ts(2018), "timePlayed": 60000},
             {"id": "old19", "playedAt": _ts(2019), "timePlayed": 60000},
@@ -270,10 +261,8 @@ class TestOverwriteGating(_OverwriteTestBase):
             yield  # pragma: no cover - makes this a generator, never reached
 
         fileSpecs = {
-            "file 2018": ((_ts(2018, 2), _ts(2018, 11), {2018}),
-                          lambda: iter([_meta("new18", _ts(2018, 3))])),
-            "file 2019": ((_ts(2019, 1, 5), _ts(2019, 12, 20), {2019}),
-                          failingGen),
+            "file 2018": lambda: iter([_meta("new18", _ts(2018, 3))]),
+            "file 2019": failingGen,
         }
         outcomes = self._runBatch(db, fileSpecs)
 
@@ -285,20 +274,20 @@ class TestOverwriteGating(_OverwriteTestBase):
         self.assertEqual(db.readProgress()["status"], "failed")
 
     def test_delete_phase_failure_rolls_back_and_aborts(self):
-        """A failure inside _deleteCoveredRange itself (not just a file's
-        import) must also roll back cleanly - the delete is no longer
+        """A failure during the range delete (not just a file's import) must also roll back cleanly - the delete is no longer
         committed on its own, so nothing survives a mid-delete exception."""
         db = self._makeDb({}, [
             {"id": "old18", "playedAt": _ts(2018), "timePlayed": 60000},
             {"id": "old19", "playedAt": _ts(2019), "timePlayed": 60000},
         ])
         fileSpecs = {
-            "file 2018": ((_ts(2018, 2), _ts(2018, 11), {2018}), lambda: iter([])),
-            "file 2019": ((_ts(2019, 1, 5), _ts(2019, 12, 20), {2019}), lambda: iter([])),
+            "file 2018": lambda: _span("r18", _ts(2018, 2), _ts(2018, 11)),
+            "file 2019": lambda: _span("r19", _ts(2019, 2), _ts(2019, 11)),
         }
-        with patch.object(db.repo, "deleteSkipsInRange", side_effect=RuntimeError("boom")):
+        with patch.object(db.repo, "deleteSkipsInRange", side_effect=RuntimeError("boom")) as delete:
             outcomes = self._runBatch(db, fileSpecs)
 
+        delete.assert_called_once()
         self.assertEqual(outcomes, ["failed", "failed"])
         playedAts = self._playedAts(db)
         self.assertIn(_ts(2018), playedAts)
@@ -317,8 +306,7 @@ class TestOverwriteGating(_OverwriteTestBase):
             {"id": "old19", "playedAt": _ts(2019), "timePlayed": 60000},
         ])
         fileSpecs = {
-            "file 2019": ((_ts(2019, 2), _ts(2019, 11), {2019}),
-                          lambda: iter([_meta("new19", _ts(2019, 3))])),
+            "file 2019": lambda: _span("r19", _ts(2019, 3), _ts(2019, 11)),
         }
         #< deleteUserWrappedFromYear, not deleteUserWrapped: c165ac0 moved this
         #  path onto the from-year delete, and patching the old name injected
@@ -337,8 +325,7 @@ class TestOverwriteGating(_OverwriteTestBase):
         executor raises RuntimeError once shut down)."""
         db = self._makeDb({}, [])
         fileSpecs = {
-            "file 2019": ((_ts(2019, 2), _ts(2019, 11), {2019}),
-                          lambda: iter([_meta("new19", _ts(2019, 3))])),
+            "file 2019": lambda: iter([_meta("new19", _ts(2019, 3))]),
         }
         with patch.object(db, "saveImagesFromTrack", side_effect=RuntimeError("shut down")):
             outcomes = self._runBatch(db, fileSpecs)
@@ -382,7 +369,7 @@ class TestOverwriteGating(_OverwriteTestBase):
         delete rewrote."""
         db = self._dbWithCachedWrappedYears(2019, 2022)
 
-        self._runBatch(db, {"file 2019": ((_ts(2019, 2), _ts(2019, 11), {2019}), lambda: iter([]))})
+        self._runBatch(db, {"file 2019": lambda: iter([_meta("new19", _ts(2019))])})
 
         self.assertEqual(self._cachedYears(db), set())
 
@@ -394,7 +381,7 @@ class TestOverwriteGating(_OverwriteTestBase):
         nothing."""
         db = self._dbWithCachedWrappedYears(2015, 2019, 2022)
 
-        self._runBatch(db, {"file 2019": ((_ts(2019, 2), _ts(2019, 11), {2019}), lambda: iter([]))})
+        self._runBatch(db, {"file 2019": lambda: iter([_meta("new19", _ts(2019))])})
 
         self.assertEqual(self._cachedYears(db), {2015})
 
@@ -421,8 +408,7 @@ class TestOverwriteStagingProgress(_OverwriteTestBase):
     def _fileSpecsWithEntries(self):
         metas = [_meta("tX", _ts(2019, 3) + i * self._PLAY_SPACING_SECONDS)
                  for i in range(self.ENTRY_COUNT)]
-        return {"file 2019": ((_ts(2019, 1, 5), _ts(2019, 12, 20), {2019}),
-                              lambda: iter(metas))}
+        return {"file 2019": lambda: iter(metas)}
 
     def _mockImporter(self, fileSpecs):
         """The base mock parses every file to ONE entry; staging counts
@@ -469,86 +455,66 @@ class TestOverwriteStagingProgress(_OverwriteTestBase):
         self.assertFalse(any(progressWrites), "a progress write ran inside the overwrite transaction")
 
 
-class TestOverwriteAbortsOnAmbiguousMatches(_OverwriteTestBase):
-    """The apply-time twin of the staging guards below: an entry whose
-    near-time lookup finds SEVERAL candidate rows is skipped rather than
-    guessing which to correct. Outside an overwrite that is safe - the entry
-    is already recorded, nothing was deleted. Inside one it is not: the
-    entry's own rows are gone with the covered range, the survivors are rows
-    just outside the span, and the skip drops a play permanently under a
-    'complete' banner. The batch must abort instead, exactly as it does for a
-    play that never made it through staging."""
+class TestOverwriteAbortsOnBoundaryMatches(_OverwriteTestBase):
+    """A possibly matching outside row must not be moved or enriched, and we
+    cannot assume it represents a different event and blindly insert a twin."""
 
-    def _dbWithTwoSurvivorsPastTheSpan(self):
-        """Two same-track plays sitting just AFTER the file's span end, so the
-        covered-range delete leaves them (it is bounded by the span, not the
-        year) while the staged entry's own row inside the span is removed."""
-        spanEnd = _ts(2019, 12, 20)
+    def _dbWithTwoSurvivorsBeforeTheSpan(self):
+        edge = _ts(2019, 12, 20)
         db = self._makeDb({}, [
-            {"id": "tX", "playedAt": _ts(2019, 3), "timePlayed": 60000},      #< inside the span: deleted
-            {"id": "tX", "playedAt": spanEnd + 5, "timePlayed": 60000},       #< survivors, both within
-            {"id": "tX", "playedAt": spanEnd + 12, "timePlayed": 60000},      #  IMPORT_MATCH_START_WINDOW_SECONDS
+            {"id": "tX", "playedAt": edge - 12, "timePlayed": 60_000},
+            {"id": "tX", "playedAt": edge - 5, "timePlayed": 60_000},
+            {"id": "tX", "playedAt": edge + 20, "timePlayed": 60_000},  # within scope, deletion rolls back
         ])
-        return db, spanEnd
+        return db, edge
 
-    def _fileSpecsLandingOnTheSurvivors(self, spanEnd):
-        return {"file 2019": ((_ts(2019, 1, 5), spanEnd, {2019}),
-                              lambda: iter([_meta("tX", spanEnd + 8)]))}
+    def _fileSpecsAtTheBoundary(self, edge):
+        return {"file 2019": lambda: iter([_meta("tX", edge)])}
 
     def test_an_ambiguous_match_aborts_the_overwrite(self):
-        db, spanEnd = self._dbWithTwoSurvivorsPastTheSpan()
+        db, edge = self._dbWithTwoSurvivorsBeforeTheSpan()
 
-        outcomes = self._runBatch(db, self._fileSpecsLandingOnTheSurvivors(spanEnd))
+        outcomes = self._runBatch(db, self._fileSpecsAtTheBoundary(edge))
 
         self.assertEqual(outcomes, ["failed"])
         self.assertEqual(db.readProgress()["status"], "failed")
 
     def test_the_original_data_survives_the_abort(self):
-        """The delete shares the batch's transaction, so the rollback has to
-        put the whole covered range back - including the row the entry that
-        could not be applied was meant to replace."""
-        db, spanEnd = self._dbWithTwoSurvivorsPastTheSpan()
+        db, edge = self._dbWithTwoSurvivorsBeforeTheSpan()
 
-        self._runBatch(db, self._fileSpecsLandingOnTheSurvivors(spanEnd))
+        self._runBatch(db, self._fileSpecsAtTheBoundary(edge))
 
-        self.assertEqual(self._playedAts(db), [_ts(2019, 3), spanEnd + 5, spanEnd + 12])
+        self.assertEqual(self._playedAts(db), [edge - 12, edge - 5, edge + 20])
 
     def test_the_abort_message_carries_no_user_data(self):
-        """Import error text is matched by substring to classify failures, so
-        a track id or title interpolated into it would be classified on."""
-        db, spanEnd = self._dbWithTwoSurvivorsPastTheSpan()
+        db, edge = self._dbWithTwoSurvivorsBeforeTheSpan()
 
-        self._runBatch(db, self._fileSpecsLandingOnTheSurvivors(spanEnd))
+        self._runBatch(db, self._fileSpecsAtTheBoundary(edge))
 
         message = db.readProgress()["message"]
         self.assertNotIn("tX", message)
         self.assertIn("original data is intact", message)
 
-    def test_a_single_match_still_corrects_in_place(self):
-        """The guard fires on ambiguity only - one candidate is still claimed
-        and corrected, which is the normal overwrite path."""
-        spanEnd = _ts(2019, 12, 20)
-        db = self._makeDb({}, [{"id": "tX", "playedAt": spanEnd + 5, "timePlayed": 60000}])
+    def test_a_single_boundary_match_aborts_without_correction(self):
+        edge = _ts(2019, 12, 20)
+        db = self._makeDb({}, [{"id": "tX", "playedAt": edge - 5, "timePlayed": 60_000}])
 
-        outcomes = self._runBatch(db, self._fileSpecsLandingOnTheSurvivors(spanEnd))
+        outcomes = self._runBatch(db, self._fileSpecsAtTheBoundary(edge))
 
-        self.assertEqual(outcomes, ["imported"])
-        self.assertEqual(self._playedAts(db), [spanEnd + 8])
+        self.assertEqual(outcomes, ["failed"])
+        self.assertEqual(self._playedAts(db), [edge - 5])
 
     def test_a_normal_import_still_skips_without_aborting(self):
-        """Nothing was deleted there, so the presumption 'already recorded'
-        holds and an ambiguous entry stays a skip, not a failure."""
-        spanEnd = _ts(2019, 12, 20)
+        edge = _ts(2019, 12, 20)
         db = self._makeDb({}, [
-            {"id": "tX", "playedAt": spanEnd + 5, "timePlayed": 60000},
-            {"id": "tX", "playedAt": spanEnd + 12, "timePlayed": 60000},
+            {"id": "tX", "playedAt": edge - 12, "timePlayed": 60_000},
+            {"id": "tX", "playedAt": edge - 5, "timePlayed": 60_000},
         ])
 
-        outcomes = self._runBatch(db, self._fileSpecsLandingOnTheSurvivors(spanEnd),
-                                  overwriteRange=False)
+        outcomes = self._runBatch(db, self._fileSpecsAtTheBoundary(edge), overwriteRange=False)
 
         self.assertEqual(outcomes, ["imported"])
-        self.assertEqual(self._playedAts(db), [spanEnd + 5, spanEnd + 12])
+        self.assertEqual(self._playedAts(db), [edge - 12, edge - 5])
 
 
 class TestOverwriteStagesBeforeDeleting(_OverwriteTestBase):
@@ -568,7 +534,7 @@ class TestOverwriteStagesBeforeDeleting(_OverwriteTestBase):
             events.append("stage")
             yield _meta("n20", _ts(2020, 6, 2))
 
-        fileSpecs = {"exportA": ((_ts(2020, 1), _ts(2020, 12), {2020}), gen)}
+        fileSpecs = {"exportA": gen}
 
         realDelete = db.repo.deletePlaysInRange
 
@@ -588,19 +554,15 @@ class TestOverwriteStagesBeforeDeleting(_OverwriteTestBase):
 
 
 class TestOverwriteAbortsOnRetryableDrops(_OverwriteTestBase):
-    """The covered range to delete is computed from a parse-only pass, but only
-    the plays that survive staging get re-inserted. A play dropped in between
-    (rate-limited lookup, unexpected error) would therefore be deleted and never
-    replaced - permanently, silently, inside the one transaction. Retryable
-    drops abort the batch before the delete; permanent ones (podcast rows that
-    can never resolve) must still be allowed through, or nobody with podcasts in
-    their export could ever run an overwrite import."""
+    """A failed lookup can leave a missing row BETWEEN the staged plays in a
+    single file, with nothing to reinsert after deletion. Fail the batch for
+    unresolved transient and malformed rows without rejecting podcast rows."""
 
     def _runBatchWithStats(self, db, fileSpecs, stats):
         """Like _runBatch, but the mocked importHistory also populates the stats
         dict the real one fills as it drops plays."""
         importer = self._mockImporter(fileSpecs)
-        generators = iter([spec[1]() for spec in fileSpecs.values()])
+        generators = iter([spec() for spec in fileSpecs.values()])
 
         def importHistory(*args, stats=None, **kwargs):
             if stats is not None:
@@ -617,8 +579,7 @@ class TestOverwriteAbortsOnRetryableDrops(_OverwriteTestBase):
         return self._makeDb({}, [{"id": "old19", "playedAt": _ts(2019), "timePlayed": 60000}])
 
     def _fileSpecs(self):
-        return {"file 2019": ((_ts(2019, 1, 5), _ts(2019, 12, 20), {2019}),
-                              lambda: iter([_meta("new19", _ts(2019, 3))]))}
+        return {"file 2019": lambda: _span("r19", _ts(2019, 3), _ts(2019, 11))}
 
     def test_transient_drop_aborts_before_anything_is_deleted(self):
         db = self._seededDb()
@@ -681,7 +642,7 @@ class TestOverwriteAbortsOnRetryableDrops(_OverwriteTestBase):
         outcomes = self._runBatchWithStats(db, self._fileSpecs(), {"droppedNegativeTime": 3})
 
         self.assertEqual(outcomes, ["imported"])
-        self.assertEqual(self._playedAts(db), [_ts(2019, 3)])
+        self.assertEqual(self._playedAts(db), [_ts(2019, 3), _ts(2019, 11)])
 
     def test_permanent_no_track_drops_do_not_abort(self):
         """Podcast/audiobook rows can never resolve - aborting on them would
@@ -691,7 +652,7 @@ class TestOverwriteAbortsOnRetryableDrops(_OverwriteTestBase):
         outcomes = self._runBatchWithStats(db, self._fileSpecs(), {"droppedNoTrack": 2})
 
         self.assertEqual(outcomes, ["imported"])
-        self.assertEqual(self._playedAts(db), [_ts(2019, 3)])   #< range replaced as intended
+        self.assertEqual(self._playedAts(db), [_ts(2019, 3), _ts(2019, 11)])
 
     def test_completion_message_reports_permanent_drops(self):
         """Overwrite mode routes per-file progress to a no-op, so the only place
@@ -898,10 +859,8 @@ class TestOverwriteAbortsOnAnUnreadableUpload(_OverwriteTestBase):
 
     def _survivingSpecs(self):
         return {
-            "part1": ((_ts(2024, 1, 10), _ts(2024, 1, 10), {2024}),
-                      lambda: iter([_meta("p1", _ts(2024, 1, 10))])),
-            "part3": ((_ts(2024, 9, 10), _ts(2024, 9, 10), {2024}),
-                      lambda: iter([_meta("p3", _ts(2024, 9, 10))])),
+            "part1": lambda: iter([_meta("p1", _ts(2024, 1, 10))]),
+            "part3": lambda: iter([_meta("p3", _ts(2024, 9, 10))]),
         }
 
     def test_the_bracketed_play_of_a_dropped_file_is_not_deleted(self):
@@ -928,7 +887,7 @@ class TestOverwriteAbortsOnAnUnreadableUpload(_OverwriteTestBase):
         self.assertIn("without the overwrite option", message)
 
     def test_it_aborts_before_the_files_are_even_parsed(self):
-        """Placed ahead of _computeCoveredRange, not merely ahead of the delete.
+        """Placed ahead of _preflightOverwriteFiles, not merely ahead of the delete.
         Nothing has been deleted either way, but the answer is already known -
         parsing every file and logging an Importer into Spotify first is work
         spent on a batch that cannot run."""
@@ -955,12 +914,12 @@ class TestOverwriteClosesSessions(_OverwriteTestBase):
     def test_the_batch_closes_the_one_session_it_builds(self):
         """A fresh TLS login must not outlive the import that opened it.
 
-        Staging's Importer holds one, and is closed. The coverage pre-pass
+        Staging's Importer holds one, and is closed. The format preflight
         builds its Importer WITHOUT cookies, so Spotify.__init__ never logs in
         and there is no session to release - pinned as "never closed" rather
         than simply dropped from the count, because a close() landing there
         would mean a session had been opened after all. Which importer gets
-        the cookies is TestCoveredRangeNeedsNoSpotifySession's half; this is
+        the cookies is TestFormatPreflightNeedsNoSpotifySession's half; this is
         the release discipline, and one mock per construction is what keeps
         the two halves from being able to swap places unnoticed."""
         db = self._makeDb({}, [])
@@ -968,7 +927,7 @@ class TestOverwriteClosesSessions(_OverwriteTestBase):
         def gen():
             yield _meta("i1", _ts(2020))
 
-        fileSpecs = {"file1": ((_ts(2020), _ts(2020), {2020}), gen)}
+        fileSpecs = {"file1": gen}
         built = []
 
         with patch("Database.database.Importer",
@@ -982,128 +941,52 @@ class TestOverwriteClosesSessions(_OverwriteTestBase):
 
 
 class TestWrappedInvalidationUsesTheUsersOwnYears(_OverwriteTestBase):
-    """Two year notions meet at the Wrapped invalidation, counted in different
-    timezones on purpose.
-
-    coverage() and the delete segmentation bucket years in the INSTANCE zone, so
-    the segments line up with the uploaded files' own coverage. A Wrapped year is
-    defined in the USER's zone instead - _computeAvailableYears reads db.tz, which
-    refreshSettings fills from that user's `timezone` setting.
-
-    Those are the same value on an instance whose users all share its zone, which
-    is why this never showed up. For a user who does not, a play near a New Year
-    boundary can be covered-year N and Wrapped-year N+1, so handing covered years
-    straight to a user-keyed cache drops the wrong one and leaves the right one
-    stale until the wrapped worker's staleness check happens to rebuild it.
-
-    The span is therefore re-bucketed in the user's zone and UNIONED in, never
-    substituted: an extra year costs one recomputation of a cache that rebuilds on
-    demand, a missing year shows wrong numbers. Nothing here touches which plays
-    are deleted - that is decided and committed before this runs.
-    """
-
-    #< UTC+14, the furthest zone there is, so the boundary case is unambiguous
-    #  whatever zone the test host is in
-    FAR_ZONE = "Pacific/Kiritimati"
+    """The protected ranges use the instance timezone, Wrapped the user's."""
 
     def _dbInFarZone(self):
         from zoneinfo import ZoneInfo
         db = self._makeDb({}, [])
-        db.tz = ZoneInfo(self.FAR_ZONE)
+        db.tz = ZoneInfo("Pacific/Kiritimati")
         return db
 
-    def _dbInInstanceZone(self):
-        """A user whose zone matches the instance's - the ordinary case, where
-        the two year notions coincide and nothing is widened."""
-        from Database.utils import getTimezone
-        db = self._makeDb({}, [])
-        db.tz = getTimezone()
-        return db
+    def _years(self, db, *files, correctedYears=()):
+        stagedFiles = [(({}, rows, len(rows), {}), "test", "", False) for rows in files]
+        return db._wrappedYearsToInvalidate(db._planOverwriteCoverage(stagedFiles), correctedYears)
 
     def test_the_users_own_year_for_the_span_is_invalidated_too(self):
         from Database.utils import convertToDatetime
         db = self._dbInFarZone()
-        #< the last hours of the year in the instance zone, already next year in
-        #  the user's
         edge = _ts(2019, 12, 31, 23)
         usersYear = convertToDatetime(edge, tz=db.tz).year
-
-        years = db._wrappedYearsToInvalidate(edge, edge, {2019}, set())
-
-        self.assertIn(usersYear, years)
+        self.assertNotEqual(usersYear, 2019)
+        self.assertIn(usersYear, self._years(db, [_meta("at-edge", edge)]))
 
     def test_the_covered_and_corrected_years_are_never_dropped(self):
-        """Widening only. Substituting the user-zone years would trade one stale
-        cache for another."""
         db = self._dbInFarZone()
-
-        years = db._wrappedYearsToInvalidate(_ts(2019), _ts(2019), {2015}, {2021})
-
-        self.assertTrue({2015, 2021}.issubset(years))
+        self.assertEqual(self._years(db, [_meta("earlier", _ts(2015))], correctedYears={2021}),
+                         {2015, 2021})
 
     def test_a_span_inside_one_year_adds_only_that_year(self):
-        """The union is the covered years' own segments, not every year between
-        the extremes of the two sets - a mid-year overwrite must not invalidate
-        a decade.
-
-        A span always arrives with the years it covers: _computeCoveredRange
-        returns (None, None, set()) when the files cover nothing, so a non-None
-        minStart and an empty coveredYears cannot both happen."""
-        db = self._dbInInstanceZone()
-
-        years = db._wrappedYearsToInvalidate(_ts(2019, 6), _ts(2019, 7), {2019}, set())
-
-        self.assertEqual(years, {2019})
+        db = self._makeDb({}, [])
+        db.tz = getTimezone()
+        self.assertEqual(self._years(db, [_meta("mid-year", _ts(2019, 6)), _meta("end", _ts(2019, 7))]),
+                         {2019})
 
     def test_a_year_the_files_do_not_cover_is_left_alone(self):
-        """The span's ENDS are covered, the middle is not - files for 2018 and
-        2021 with nothing in between.
-
-        _deletePlaysInCoveredRange deliberately protects those gap years: no
-        file covers them, so their plays are untouched and it returns them as
-        skippedYears. Invalidating their Wrapped anyway contradicts the delete
-        it is supposed to be following, and costs a full-year recomputation on
-        the request thread the next time someone opens that year (the cache
-        miss in wrapped_builder recalculates synchronously).
-
-        The same protected-gap case is already pinned for the delete side by
-        test_missing_years_inside_the_span_are_protected.
-
-        Deliberately NOT in the far zone: a user 14 hours ahead genuinely owns
-        part of the neighbouring year, so the last moments of covered 2018 are
-        their 2019 and pulling it in is correct. Matching zones isolates the gap
-        from the timezone widening, which the test below covers separately."""
-        db = self._dbInInstanceZone()
-
-        years = db._wrappedYearsToInvalidate(_ts(2018, 6), _ts(2021, 6), {2018, 2021}, set())
-
-        self.assertNotIn(2019, years)
-        self.assertNotIn(2020, years)
-        self.assertTrue({2018, 2021}.issubset(years))
+        db = self._makeDb({}, [])
+        db.tz = getTimezone()
+        self.assertEqual(self._years(db, [_meta("earlier", _ts(2018))], [_meta("later", _ts(2021))]),
+                         {2018, 2021})
 
     def test_a_covered_year_still_contributes_the_users_year_for_its_own_edges(self):
-        """Narrowing to covered years must not lose the timezone widening this
-        function exists for: the covered year's segment is what gets re-bucketed
-        now, rather than the whole span."""
-        from Database.utils import convertToDatetime
         db = self._dbInFarZone()
-        #< inside covered year 2019 but already 2020 in the user's zone
         edge = _ts(2019, 12, 31, 23)
-        usersYear = convertToDatetime(edge, tz=db.tz).year
+        self.assertEqual(self._years(db, [_meta("mid-year", _ts(2019, 6)), _meta("end", edge)]),
+                         {2019, 2020})
 
-        years = db._wrappedYearsToInvalidate(_ts(2019, 6), edge, {2019}, set())
-
-        self.assertIn(usersYear, years)
-        self.assertNotEqual(usersYear, 2019)  #< guards the test itself
-
-    def test_an_empty_covered_range_keeps_the_sets_it_was_given(self):
-        """minStart is None when nothing was covered; there is no span to bucket
-        and the corrected years still have to be honoured."""
+    def test_an_empty_covered_range_keeps_the_corrected_years(self):
         db = self._dbInFarZone()
-
-        years = db._wrappedYearsToInvalidate(None, None, {2019}, {2020})
-
-        self.assertEqual(years, {2019, 2020})
+        self.assertEqual(self._years(db, [], correctedYears={2020}), {2020})
 
 
 class TestMusicoletOverwriteAbortEndToEnd(_OverwriteTestBase):
@@ -1178,11 +1061,11 @@ class TestMusicoletOverwriteAbortEndToEnd(_OverwriteTestBase):
         self.assertEqual(len(self._playedAts(db)), 2, "both expanded plays landed")
 
 
-class TestCoveredRangeNeedsNoSpotifySession(DatabaseTestCase):
-    """The covered-range pre-pass is pure parsing, and must stay offline.
+class TestFormatPreflightNeedsNoSpotifySession(DatabaseTestCase):
+    """The format preflight is pure parsing and must stay offline.
 
-    _computeCoveredRange only calls _convertToList and coverage, and neither
-    touches Importer.sp - the client exists for the metadata lookups
+    _preflightOverwriteFiles only calls _convertToList, which never touches
+    Importer.sp - the client exists for the metadata lookups
     (_searchForSong/_fetchTrackMeta), which belong to the staging phase. It
     built one anyway, through _withCookiesFile: a cookies file written and
     deleted, and a full spotapi login with a TLSClient of its own, on every
@@ -1223,15 +1106,10 @@ class TestCoveredRangeNeedsNoSpotifySession(DatabaseTestCase):
         db = self._makeDb({}, [])
 
         with patch.object(Spotify, "login", autospec=True) as login:
-            minStart, maxEnd, coveredYears = db._computeCoveredRange([self._CONTENT])
+            self.assertTrue(db._preflightOverwriteFiles([self._CONTENT]))
+            self.assertFalse(db._preflightOverwriteFiles([self._CONTENT, "corrupt"]))
 
-        self.assertEqual(login.call_count, 0,
-                         "the parse-only pre-pass built a Spotify session")
-        #< and it still parses. A pre-pass that answered None would abort every
-        #  overwrite import - a far worse outcome than the login it saves
-        self.assertEqual(coveredYears, {2019})
-        self.assertIsNotNone(minStart)
-        self.assertIsNotNone(maxEnd)
+        self.assertEqual(login.call_count, 0, "the format preflight built a Spotify session")
 
     def test_staging_still_gets_the_cookies_the_pre_pass_gave_up(self):
         """The metadata lookups are the whole reason a login exists here."""

@@ -254,7 +254,7 @@ class TestMusicoletImport(unittest.TestCase):
 
         list(importer.importMusicoletCSVExport(rows, known=[], progressCallback=lambda *a: None, stats=stats))
         countedByTheImport = dict(stats)
-        importer.coverage(rows, "musicoletPremium")   #< the overwrite path's second expansion
+        importer.coverage(rows, "musicoletPremium")   #< a raw parser-only estimate
 
         self.assertEqual(stats, countedByTheImport, "coverage() must add nothing")
         self.assertEqual(stats["droppedMalformed"], 1)
@@ -610,7 +610,7 @@ class TestExtrasExtraction(unittest.TestCase):
 
 
 class TestCoverage(unittest.TestCase):
-    """coverage() feeds the overwrite import: the batch span plus the set of
+    """coverage() estimates a raw file's span plus the set of
     calendar years the export actually has entries in - years derived from
     START timestamps, so a play straddling New Year doesn't spuriously cover
     the next year."""

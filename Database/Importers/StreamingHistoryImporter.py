@@ -725,13 +725,12 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
         return len(self._expandMusicoletRows(parsedHistory))
 
     def coverage(self, parsedHistory, exportType):
-        """(minStart, maxEnd, coveredYears) across every entry (skip-length
-        included) - the overwrite import deletes covered-year segments within
-        the span before re-importing. Years come from START timestamps so a
-        play straddling New Year doesn't spuriously cover the next year; the
-        offline_timestamp correction applies, widening the span to where
-        offline plays actually happened. None when the export is empty or
-        unrecognized - the caller must abort instead of deleting anything."""
+        """Parse-only (minStart, maxEnd, coveredYears) estimate within a file.
+
+        Includes all readable entries, even ones that won't become plays.
+        The overwrite service uses successfully staged plays, not this
+        estimate, to determine what may be replaced.
+        """
         entryFunctions = {
             "spotifyAcountExport": (self._accountEntryTuple, lambda rows: rows),
             "spotifyExtendedExport": (self._extendedEntryTuple, lambda rows: rows),

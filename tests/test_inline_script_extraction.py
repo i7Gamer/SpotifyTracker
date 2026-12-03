@@ -173,10 +173,12 @@ class ImportPageScriptTestCase(unittest.TestCase):
                 self.assertIn(name, self.script)
 
     def test_a_destructive_overwrite_is_still_confirmed_first(self):
-        """The dialog is the only thing between a mis-click and deleting every
-        play in the covered years, live-tracked ones included."""
+        """The dialog warns about deleting existing history within each file's range."""
         self.assertIn("confirm(", self.script)
-        self.assertIn("This deletes ALL recorded plays", self.script)
+        self.assertIn("This deletes recorded plays and skips", self.script)
+        self.assertIn("within the listening time range of each file", self.script)
+        self.assertIn("manually added ones", self.script)
+        self.assertIn("cannot be undone", self.script)
         self.assertIn("event.preventDefault()", self.script)
 
     def test_the_confirmation_is_gated_on_the_overwrite_checkbox(self):

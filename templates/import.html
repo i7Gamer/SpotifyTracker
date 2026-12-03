@@ -58,9 +58,9 @@
         <input id="overwrite-range" type="checkbox" name="overwrite_range" />
         Replace existing data in the time covered by these files
       </label>
-      <p class="import-note">Deletes <strong>all</strong> recorded plays in the years these files cover - including
-        live-tracked and manually added ones - then re-imports them fresh. Use it to fix previously imported data
-        (e.g. wrong offline-play timestamps). Years no uploaded file covers are left untouched, but upload your
+      <p class="import-note">Deletes recorded plays and skips within each file's listening time range, including
+        live-tracked and manually added ones, then re-imports from the files. Gaps between uploaded time ranges
+        are left untouched. Use it to fix previously imported data (e.g. wrong offline-play timestamps), and upload your
         complete export to be safe. Cannot be undone.</p>
       <button type="submit" class="primary-button">Start Import</button>
     </form>
