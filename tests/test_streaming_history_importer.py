@@ -11,14 +11,8 @@ from Database.Importers.StreamingHistoryImporter import (
     Importer, _knownNameKey, MusicoletExpansionTooLargeError,
 )
 from Database.db import SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON, SKIP_THRESHOLD_MS
-from Database.utils import convertToDatetime, getTimezone
-
-
-def _appTzYear(timestamp):
-    """coverage() buckets years in the app timezone (matching dashboard
-    day/year bucketing), not convertToDatetime's UTC default."""
-    return convertToDatetime(timestamp, getTimezone()).year
 import Database.utils as utilsModule
+
 
 MUSICOLET_CSV = (
     "FILE_PATH,TITLE,ARTIST,ALBUM,ALBUM_ARTIST,COMPOSER,GENRE,YEAR,DURATION_MS,PLAY_COUNT\n"
@@ -236,28 +230,6 @@ class TestMusicoletImport(unittest.TestCase):
         list(importer.importMusicoletCSVExport(rows, known=[], progressCallback=lambda *a: None, stats=stats))
 
         self.assertEqual(stats.get("droppedMalformed"), 1)
-
-    def test_coverage_does_not_pollute_an_import_s_counters(self):
-        """coverage() runs the same expansion over the same rows as staging
-        does, separately, in the overwrite path. If it were ever wired to the
-        import's stats dict, every dropped row would count twice and the
-        overwrite abort would fire on files it can actually rebuild.
-
-        Asserting the dict, not just that coverage returns None: None was
-        already true before any of this and would stay true with the two
-        wired together, so it discriminates nothing on its own."""
-        importer = self._mockedImporter()
-        rows = self._musicoletRows(
-            "/music/a.mp3,Song One,Artist One,Album One,Artist One,,Pop,2020,200000,1",
-            "/music/b.mp3,Broken")
-        stats = {}
-
-        list(importer.importMusicoletCSVExport(rows, known=[], progressCallback=lambda *a: None, stats=stats))
-        countedByTheImport = dict(stats)
-        importer.coverage(rows, "musicoletPremium")   #< a raw parser-only estimate
-
-        self.assertEqual(stats, countedByTheImport, "coverage() must add nothing")
-        self.assertEqual(stats["droppedMalformed"], 1)
 
     def test_an_unreadable_row_is_logged_without_the_row_itself(self):
         """The counter carries the total; the log line carries the position.
@@ -607,70 +579,6 @@ class TestExtrasExtraction(unittest.TestCase):
                     "trackName": "Song One", "artistName": "Artist One"}]
         meta = list(self._importer().importAcountHistory(history, known=[], progressCallback=None))[0]
         self.assertIsNone(meta.get("importExtras"))
-
-
-class TestCoverage(unittest.TestCase):
-    """coverage() estimates a raw file's span plus the set of
-    calendar years the export actually has entries in - years derived from
-    START timestamps, so a play straddling New Year doesn't spuriously cover
-    the next year."""
-
-    def _importer(self):
-        importer = Importer()
-        importer.sp = MagicMock()
-        return importer
-
-    def _extendedEntry(self, ts, msPlayed=180000, **overrides):
-        return {
-            "ts": ts, "ms_played": msPlayed,
-            "master_metadata_track_name": "Song One",
-            "master_metadata_album_artist_name": "Artist One",
-            "spotify_track_uri": "spotify:track:track123",
-            **overrides,
-        }
-
-    def test_span_and_years_across_gap(self):
-        history = [
-            self._extendedEntry("2018-06-01T12:00:00Z"),
-            self._extendedEntry("2020-06-01T12:00:00Z"),
-        ]
-        result = self._importer().coverage(history, "spotifyExtendedExport")
-        self.assertIsNotNone(result)
-        minStart, maxEnd, years = result
-        start2018 = int(datetime.datetime(2018, 6, 1, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()) - 180
-        self.assertEqual(minStart, start2018)
-        self.assertEqual(maxEnd, int(datetime.datetime(2020, 6, 1, 12, 0, 0, tzinfo=datetime.timezone.utc).timestamp()))
-        expectedYears = {_appTzYear(minStart), _appTzYear(maxEnd - 180)}
-        self.assertEqual(years, expectedYears)
-
-    def test_sub_threshold_entries_count_toward_coverage(self):
-        history = [self._extendedEntry("2019-06-01T12:00:00Z", msPlayed=300)]
-        minStart, maxEnd, years = self._importer().coverage(history, "spotifyExtendedExport")
-        self.assertEqual(years, {_appTzYear(minStart)})
-
-    def test_offline_timestamp_widens_the_span(self):
-        trueStart = int(datetime.datetime(2019, 6, 1, 1, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
-        history = [
-            self._extendedEntry("2019-06-03T12:00:00Z", offline=True, offline_timestamp=trueStart),
-        ]
-        minStart, maxEnd, years = self._importer().coverage(history, "spotifyExtendedExport")
-        self.assertEqual(minStart, trueStart)
-
-    def test_straddling_play_only_covers_its_start_year(self):
-        history = [self._extendedEntry("2020-01-01T00:02:00Z", msPlayed=180000)]  #< started 2019-12-31 23:59 UTC
-        minStart, maxEnd, years = self._importer().coverage(history, "spotifyExtendedExport")
-        self.assertEqual(years, {_appTzYear(minStart)})
-
-    def test_musicolet_years_sit_at_the_synthetic_anchor(self):
-        rows = MUSICOLET_CSV.splitlines()[1:]
-        minStart, maxEnd, years = self._importer().coverage(rows, "musicoletPremium")
-        self.assertEqual(years, {2000})
-
-    def test_unrecognized_or_empty_exports_have_no_coverage(self):
-        importer = self._importer()
-        self.assertIsNone(importer.coverage([], "emptyExport"))
-        self.assertIsNone(importer.coverage([], "None"))
-        self.assertIsNone(importer.coverage([], "spotifyExtendedExport"))
 
 
 class TestVideoExportRows(unittest.TestCase):

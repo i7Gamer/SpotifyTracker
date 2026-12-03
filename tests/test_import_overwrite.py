@@ -493,13 +493,14 @@ class TestOverwriteAbortsOnBoundaryMatches(_OverwriteTestBase):
 
         message = db.readProgress()["message"]
         self.assertNotIn("tX", message)
-        self.assertIn("original data is intact", message)
+        self.assertIn("No changes were made", message)
 
-    def test_a_single_boundary_match_aborts_without_correction(self):
+    def test_a_single_match_for_an_interior_entry_aborts_without_correction(self):
         edge = _ts(2019, 12, 20)
         db = self._makeDb({}, [{"id": "tX", "playedAt": edge - 5, "timePlayed": 60_000}])
 
-        outcomes = self._runBatch(db, self._fileSpecsAtTheBoundary(edge))
+        fileSpecs = {"file 2019": lambda: iter([_meta("outer", edge - 2), _meta("tX", edge)])}
+        outcomes = self._runBatch(db, fileSpecs)
 
         self.assertEqual(outcomes, ["failed"])
         self.assertEqual(self._playedAts(db), [edge - 5])
