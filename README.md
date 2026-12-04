@@ -132,6 +132,35 @@ The admin console's **"Restart app to apply"** button (hidden unless `ALLOW_INST
 - **Docker** already does (`restart: always`), so it is safe to enable there.
 - **Running `python wsgi.py` directly**, wrap it in a supervisor first (NSSM, a Task Scheduler task, or `while ($true) { python wsgi.py }`) — otherwise the button just stops the app with nothing to bring it back.
 
+### Re-importing Musicolet CSV history
+
+Musicolet backups give play counts, not timestamps for individual listens.
+SpotifyTracker generates an archive timeline for them. Once saved in the
+database, its timezone does not change when you change `TZ` or a profile's
+display timezone. Fresh databases use UTC.
+
+On an upgraded database without a saved archive clock, the first new Musicolet
+CSV import looks for plays within ±14 hours of 2000-01-01 00:00 UTC, the
+Musicolet timeline's starting point in UTC. It checks the earliest play in
+that window for each track in each account. If all of those indicate the
+same UTC offset in 15-minute steps, the app saves that fixed offset. If
+there are no plays in the window, it saves UTC. Existing plays are not
+rewritten.
+
+If the candidate timestamps disagree or do not indicate a valid offset, the CSV
+import is refused without changing your history. Before importing, set
+`MUSICOLET_LEGACY_TZ` to the original IANA timezone (for example
+`Europe/Zurich`) and restart. An explicit zone takes precedence while
+resolving an unpinned archive. It does not replace an existing pin or repair
+older mixed history. The first timestamps can reveal disagreement between
+tracks, but not necessarily a later offset change within one track. Startup
+and ordinary Spotify JSON imports do not need the setting.
+
+A fixed offset cannot reproduce later timezone changes. For Zürich, the
+first difference would be at the end of March 2000 (about 36,000 plays of
+one 200-second track). If a track's generated timeline spans a change like
+that, set the original IANA zone before the first new Musicolet import.
+
 ## Backups
 
 Listening history, tracks, images and login sessions all live in one SQLite file at `Database/Data/spotify_stats.db`. The cover and artist images sit beside it in `Database/Data/Media/` and belong in the same backup — a database restored without them still works, but every image is re-downloaded on demand.

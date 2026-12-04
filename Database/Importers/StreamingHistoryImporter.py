@@ -14,13 +14,15 @@ logger = logging.getLogger(__name__)
 try:
     from Database.Formatters.spotifyClient import Client
     from Database.db import (SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON, SKIP_THRESHOLD_MS,
-                             looksLikeSpotifyTrackId)
+                             looksLikeSpotifyTrackId,
+                             MUSICOLET_SYNTHETIC_TIME_ANCHOR as _MUSICOLET_SYNTHETIC_TIME_ANCHOR)
     from Database.utils import timeToInt, timeToIntUTC, parseError
     from Database.Spotify import Spotify
 except ModuleNotFoundError:
     from Formatters.spotifyClient import Client
     from db import (SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON, SKIP_THRESHOLD_MS,
-                    looksLikeSpotifyTrackId)
+                    looksLikeSpotifyTrackId,
+                    MUSICOLET_SYNTHETIC_TIME_ANCHOR as _MUSICOLET_SYNTHETIC_TIME_ANCHOR)
     from utils import timeToInt, timeToIntUTC, parseError
     from Spotify import Spotify
 
@@ -236,9 +238,7 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
         dated 1969, where it sits in the streak calendar and the year list
         forever.
 
-        Read through timeToInt because a start is
-        not always a number here. The Musicolet path formats its synthetic
-        stamps as strings, and a caller may pass a datetime.
+        Read through timeToInt because a caller may pass a time string or datetime.
 
         The floor is the epoch, NOT MIN_PLAUSIBLE_PLAY_TIMESTAMP, even though
         that constant is right there and reads like the obvious bound: those
@@ -730,11 +730,13 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
     # deduped by the plays.UNIQUE constraint instead of creating a fresh batch
     # of fake plays every time. An updated file with a higher play count for a
     # track only adds the new tail of plays.
-    MUSICOLET_SYNTHETIC_TIME_ANCHOR = datetime.datetime(2000, 1, 1)
+    MUSICOLET_SYNTHETIC_TIME_ANCHOR = _MUSICOLET_SYNTHETIC_TIME_ANCHOR
+    # The DB pins a legacy archive zone for an existing installation. Standalone
+    # importers have no legacy rows and use UTC, never the mutable display zone.
+    musicoletTimezone: datetime.tzinfo = datetime.timezone.utc
     # Floor on how far the synthetic clock advances between two plays of the
-    # same row. Tied to the SERIALISED resolution, not chosen for taste: the
-    # stamp below is formatted "%Y-%m-%d %H:%M:%S" and stored as an epoch
-    # SECOND, so any smaller advance produces the identical (track, played_at)
+    # same row. Stamps are stored in whole epoch seconds, so a smaller advance
+    # can produce the identical (track, played_at)
     # pair - which insertPlay reads as a play it already holds and silently
     # discards, counted by no drop stat and therefore invisible to
     # _guardStagedDrops. A row with DURATION_MS=0 lost every play but the
@@ -821,7 +823,9 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
 
                 trackTime = self.MUSICOLET_SYNTHETIC_TIME_ANCHOR
                 for _ in range(playCount):
-                    startTimestamp = trackTime.strftime("%Y-%m-%d %H:%M:%S")
+                    # Keep the legacy wall-clock sequence, including its DST
+                    # transitions, but resolve it against the pinned zone.
+                    startTimestamp = int(trackTime.replace(tzinfo=self.musicoletTimezone).timestamp())
                     formatedData.append((
                         name,
                         mainArtist,

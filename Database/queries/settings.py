@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta, timezone, tzinfo
+from os import environ
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from Database.queries._base import (
     ALBUM_BIO_FETCH_WORKERS_KEY,
@@ -70,6 +73,49 @@ from Database.queries._base import (
 from config import MEDIA_FOLDER_SIZE_CACHE_TTL_SECONDS
 
 logger = logging.getLogger(__name__)
+
+MUSICOLET_ARCHIVE_TIMEZONE_KEY = "musicolet_archive_timezone"
+MUSICOLET_LEGACY_TZ_ENV = "MUSICOLET_LEGACY_TZ"
+MUSICOLET_ANCHOR_UTC_TS = db.MUSICOLET_SYNTHETIC_TIME_ANCHOR.replace(tzinfo=timezone.utc).timestamp()
+MUSICOLET_OFFSET_STEP_SECONDS = int(timedelta(minutes=15).total_seconds())
+MUSICOLET_MAX_OFFSET_SECONDS = int(timedelta(hours=14).total_seconds())
+MUSICOLET_OFFSET_PREFIX = "utc-offset:"
+_MUSICOLET_EMPTY_HISTORY = "NOT EXISTS (SELECT 1 FROM plays UNION ALL SELECT 1 FROM imported_files)"
+
+
+def _validMusicoletOffset(seconds: float) -> bool:
+    return abs(seconds) <= MUSICOLET_MAX_OFFSET_SECONDS and seconds % MUSICOLET_OFFSET_STEP_SECONDS == 0
+
+
+def _storedMusicoletTimezone(value: str | None) -> tzinfo | None:
+    if not value:
+        return None
+    try:
+        if value.startswith(MUSICOLET_OFFSET_PREFIX):
+            offset = int(value.removeprefix(MUSICOLET_OFFSET_PREFIX))
+            return timezone(timedelta(seconds=offset)) if _validMusicoletOffset(offset) else None
+        return ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _inferMusicoletOffset(conn) -> int | None:
+    # Filter before MIN: unrelated old plays cannot hide a real anchor.
+    # Keep accounts separate even when they share a Spotify track ID.
+    starts = conn.execute("""
+        SELECT MIN(played_at) FROM plays WHERE played_at BETWEEN ? AND ?
+        GROUP BY username, track_id
+    """, (
+        MUSICOLET_ANCHOR_UTC_TS - MUSICOLET_MAX_OFFSET_SECONDS,
+        MUSICOLET_ANCHOR_UTC_TS + MUSICOLET_MAX_OFFSET_SECONDS,
+    ))
+    offset = None
+    for (stamp,) in starts:
+        candidate = MUSICOLET_ANCHOR_UTC_TS - stamp
+        if not _validMusicoletOffset(candidate) or (offset is not None and candidate != offset):
+            return None
+        offset = int(candidate)
+    return offset if offset is not None else 0
 
 # Ceiling on the OS-level folder scan (`du` on Linux, PowerShell on Windows).
 # It is the fast path, not the answer: a scan that hits this falls through to
@@ -224,6 +270,56 @@ class SettingQueries:
             """,
             (key, value),
         )
+
+    def pinMusicoletArchiveTimezone(self, *, forImport: bool = False) -> tzinfo | None:
+        """Only initialize empty history on startup. Resolve existing history
+        when a new Musicolet import needs it, never from the current display TZ.
+        An explicit legacy IANA zone overrides inference, not an existing pin.
+        """
+        saved = self.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY)
+        if saved is not None:
+            return _storedMusicoletTimezone(saved)
+
+        conn = self._conn()
+        if not forImport:
+            if conn.execute(f"SELECT {_MUSICOLET_EMPTY_HISTORY}").fetchone()[0]:
+                # An import could have written history since the read above.
+                with conn:
+                    conn.execute(f"""INSERT OR IGNORE INTO app_settings (key, value)
+                                     SELECT ?, 'UTC' WHERE {_MUSICOLET_EMPTY_HISTORY}""",
+                                 (MUSICOLET_ARCHIVE_TIMEZONE_KEY,))
+            return _storedMusicoletTimezone(self.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY))
+
+        # Resolve against the same snapshot we pin, and re-read if another
+        # importer won the first pin. No parsing or network work under the lock.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            saved = self.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY)
+            if saved is None:
+                saved = self._selectMusicoletArchiveClock(conn)
+                if saved is not None:
+                    conn.execute("INSERT INTO app_settings (key, value) VALUES (?, ?)",
+                                 (MUSICOLET_ARCHIVE_TIMEZONE_KEY, saved))
+        return _storedMusicoletTimezone(saved)
+
+    @staticmethod
+    def _selectMusicoletArchiveClock(conn) -> str | None:
+        if conn.execute(f"SELECT {_MUSICOLET_EMPTY_HISTORY}").fetchone()[0]:
+            return "UTC"
+        hint = environ.get(MUSICOLET_LEGACY_TZ_ENV, "").strip()
+        if hint:
+            try:
+                ZoneInfo(hint)
+            except (ZoneInfoNotFoundError, ValueError):
+                return None
+            return hint
+        offset = _inferMusicoletOffset(conn)
+        if offset is None:
+            return None
+        # Inferred offsets cannot follow later zone-rule changes. Zürich's
+        # first divergence is its March 2000 DST jump (~36k plays of one
+        # 200-second track); use the original IANA zone for such long runs.
+        return f"{MUSICOLET_OFFSET_PREFIX}{offset}" if offset else "UTC"
 
     # ---- Typed numeric settings ------------------------------------------------
 

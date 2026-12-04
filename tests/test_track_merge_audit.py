@@ -5,6 +5,7 @@ The audit swept every track-keyed read in the app and classified it. These
 tests cover the fixes it demanded - each one names the user-visible symptom it
 prevents, because that is what a regression here costs.
 """
+import datetime
 import os
 import sys
 import unittest
@@ -108,10 +109,11 @@ class TestOnThisDayCountsTheSongOnce(MergedPairTestCase):
     def test_the_winner_is_the_merged_song_not_a_lesser_track(self):
         """3 plays of the single + 2 of the album cut on the same day is 5
         plays of one song; a 4-play other track must not win the year card."""
-        import time as _time
         db = self._makeDb({}, [])
         conn = db.repo._conn()
-        dayTs = _time.time() - 365 * 86400   #< this day last year
+        # Use local noon on the same calendar date, even across a leap year.
+        reportDay = datetime.datetime(2024, 3, 1, 12, tzinfo=db.tz)
+        dayTs = reportDay.replace(year=reportDay.year - 1).timestamp()
         with conn:
             conn.execute("INSERT OR IGNORE INTO albums (id, name, url) VALUES ('alb', 'A', '')")
             for trackId, name in ((SINGLE, 'Shared Song'), (ALBUM_CUT, 'Shared Song'), (OTHER, 'Other Song')):
@@ -124,7 +126,7 @@ class TestOnThisDayCountsTheSongOnce(MergedPairTestCase):
                                  "VALUES (?, ?, ?, 200000)", (db.user, trackId, dayTs + i * 60))
             conn.execute("UPDATE tracks SET canonical_id=? WHERE id=?", (ALBUM_CUT, SINGLE))
 
-        entries = db.getOnThisDay()
+        entries = db.getOnThisDay(now=reportDay)
 
         self.assertTrue(entries, "expected an on-this-day entry")
         self.assertEqual(entries[0]["trackId"], ALBUM_CUT)
