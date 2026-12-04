@@ -4,9 +4,14 @@
 from __future__ import annotations
 import sqlite3
 import threading
+from datetime import datetime
 from pathlib import Path
 
 SQLITE_BUSY_TIMEOUT_MS = 5000   #< how long a writer waits for a lock before raising "database is locked"
+
+# The Musicolet importer and legacy inference interpret this same wall-clock
+# anchor in different zones. Keep the value naive until the zone is chosen.
+MUSICOLET_SYNTHETIC_TIME_ANCHOR = datetime(2000, 1, 1)
 
 # tracks.created_reason value marking catalog rows the importer fabricated because a
 # Spotify lookup definitively failed (deleted/unavailable track). The UI badges these

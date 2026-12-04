@@ -237,6 +237,9 @@ class SpotifyDashboardApp(ViewModelMixin, PaginationMixin, DateRangeMixin, Wrapp
         # (see Database/repository.py) instead of secrets/users_map.json and
         # secrets/cookies.json.
         self.repo = Repository()
+        # Record UTC while a fresh database is still empty. Never guess the
+        # archive zone of existing history from the current instance timezone.
+        self.repo.pinMusicoletArchiveTimezone()
         # Size the shared background thread pools from admin settings, once,
         # before any Database instance (and its workers) is constructed. A
         # changed value applies only after a restart - see configureWorkerPools.

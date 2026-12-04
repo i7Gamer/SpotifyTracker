@@ -30,6 +30,7 @@ from Database.db import RESTRICTED_FALLBACK_REASON, SYNTHETIC_FALLBACK_REASON
 #< a direct import, unlike _dbmod above: Database.utils imports nothing but the
 #  standard library, so it cannot take part in the cycle _dbmod exists to break
 from Database.utils import flaskDebugEnabled
+from Database.queries.settings import MUSICOLET_LEGACY_TZ_ENV
 from Database.metadata_repair import WrappedRepairResult
 from Database.backfill_matching import BackfillPage
 
@@ -142,6 +143,15 @@ class ConflictingImportDurationError(ImportFailureCategory):
     """Two staged versions of one exact overwrite key disagree about listening time."""
 
 
+class UnknownMusicoletArchiveTimezoneError(ImportFailureCategory):
+    """No stable, trustworthy timezone can preserve existing CSV play keys."""
+
+
+MUSICOLET_TIMEZONE_MESSAGE = (
+    f"the Musicolet archive timezone could not be determined; set {MUSICOLET_LEGACY_TZ_ENV} "
+    "to the IANA timezone used for the original Musicolet imports"
+)
+
 # The diagnostic is logged; progress messages choose fixed text by exception type.
 AMBIGUOUS_MATCH_ABORT_MESSAGE = (
     "an uploaded entry matches several existing plays of the same track, so there is no single "
@@ -175,6 +185,8 @@ def _classifyImportFailureReason(e: Exception) -> str:
         return "an ambiguous match aborted this file"
     if isinstance(e, UnreadableImportEntriesError):
         return "the file could not be read"
+    if isinstance(e, UnknownMusicoletArchiveTimezoneError):
+        return MUSICOLET_TIMEZONE_MESSAGE
     if isinstance(e, UnsupportedImportFormatError):
         return "unrecognised export format"
     return "an unexpected error"
@@ -349,7 +361,9 @@ class ImportMixin:
                 runState.pendingRepairImpacts = pendingRepairImpactsBefore
                 runState.correctedYears = correctedYearsBefore
                 runState.committedRepairResult = None
-                self.writeProgress("failed", 0, 0, f"{progressPrefix}Import failed: {_dbmod.parseError(e)}", error=True)
+                failure = (MUSICOLET_TIMEZONE_MESSAGE if isinstance(e, UnknownMusicoletArchiveTimezoneError)
+                           else _dbmod.parseError(e))
+                self.writeProgress("failed", 0, 0, f"{progressPrefix}Import failed: {failure}", error=True)
                 raise
             if staged is None:
                 return
@@ -366,8 +380,8 @@ class ImportMixin:
     def _stageImportData(self, importer, exportedHistory, progressPrefix, hasPriorError,
                          reportProgress, runState, deferCommit, knownTracks=None):
         """Phase 1 of an import: parse the export and fetch any missing track
-        metadata from Spotify. Does NO database writes and holds NO write
-        transaction, so this network-bound work cannot block other writers.
+        metadata from Spotify. Writes no plays and holds no write transaction
+        during lookups, so this network-bound work cannot block other writers.
         Returns (stagedTracks, stagedPlays, total, importStats), or None when
         the file parsed to nothing; raises ValueError on a corrupt file.
 
@@ -386,6 +400,12 @@ class ImportMixin:
                 "Unrecognized or corrupt export file - expected a Spotify JSON export or Musicolet CSV backup")
         if not parsedHistory:
             return None
+
+        if exportType == "musicoletPremium":
+            zone = self.repo.pinMusicoletArchiveTimezone(forImport=True)
+            if zone is None:
+                raise UnknownMusicoletArchiveTimezoneError(MUSICOLET_TIMEZONE_MESSAGE)
+            importer.musicoletTimezone = zone
 
         # Plays, not rows: one Musicolet CSV row carries a play COUNT and
         # expands to that many plays, so the loop below - which counts what the
@@ -1151,6 +1171,8 @@ class ImportMixin:
             message = OVERWRITE_ERROR_MESSAGE
             if isinstance(e, UnreadableImportEntriesError):
                 message = "Overwrite import aborted: an uploaded file could not be read, so no changes were made."
+            elif isinstance(e, UnknownMusicoletArchiveTimezoneError):
+                message = f"Overwrite import aborted: {MUSICOLET_TIMEZONE_MESSAGE}. No changes were made."
             self.writeProgress("failed", 0, total, message, error=True)
             return ["failed"] * total
 

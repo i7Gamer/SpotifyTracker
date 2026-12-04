@@ -11,7 +11,11 @@ precedence after restart, and the same effective values are used by the admin
 form, scheduled worker and pre-upgrade snapshot. If either effective value is
 `0`, automatic scheduled and pre-upgrade snapshots are disabled; **Create
 Backup Now** remains available. `BACKUP_DIR` remains the environment-controlled
-destination.
+destination. Rotation manages only the worker's exact
+`spotify_stats_backup_YYYYMMDD_HHMMSS.db` filenames. To keep a manual copy in
+the same directory, give it a different name (for example, append
+`_before_upgrade` before `.db`). A copy that keeps the original generated name
+is still eligible for rotation.
 
 ## Getting snapshots off the machine
 

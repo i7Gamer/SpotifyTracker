@@ -15,7 +15,24 @@ permissions:
 # Linting lives in its own workflow (lint.yml) so the README can carry a Lint
 # badge that reflects ruff alone - GitHub badges are per-workflow, not per-job.
 jobs:
+  # Keep the existing required check name. The two test jobs run concurrently,
+  # but neither a failure nor a skipped job may leave the old gate green.
   test:
+    needs: [test-linux, test-windows-import]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both test jobs to pass
+        env:
+          LINUX_RESULT: ${{ needs.test-linux.result }}
+          WINDOWS_RESULT: ${{ needs.test-windows-import.result }}
+        run: |
+          if [[ "$LINUX_RESULT" != success || "$WINDOWS_RESULT" != success ]]; then
+            echo "::error::Test gate failed (Linux: $LINUX_RESULT, Windows import: $WINDOWS_RESULT)"
+            exit 1
+          fi
+
+  test-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -45,6 +62,29 @@ jobs:
 
       - name: Run tests
         run: pytest tests -q --durations=20 -n auto
+
+  # Windows refuses to remove a temporary SQLite database if a background
+  # import thread still holds it open; Linux permits the unlink.
+  test-windows-import:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
+
+      - name: Run overwrite imports in one process
+        run: python -m pytest tests/test_import_overwrite_file_coverage.py -q -n 0
+
+      - name: Run overwrite imports with the default worker pool
+        run: python -m pytest tests/test_import_overwrite_file_coverage.py -q
 
   # Its own job, not a step in the one above, for two reasons. Coverage roughly
   # triples the run (~2min vs ~44s), and a separate job costs no wall-clock
