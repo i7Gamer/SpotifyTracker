@@ -13,13 +13,15 @@ logger = logging.getLogger(__name__)
 try:
     from Database.Formatters.spotifyClient import Client
     from Database.db import (SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON, SKIP_THRESHOLD_MS,
-                             looksLikeSpotifyTrackId)
+                             looksLikeSpotifyTrackId,
+                             MUSICOLET_SYNTHETIC_TIME_ANCHOR as _MUSICOLET_SYNTHETIC_TIME_ANCHOR)
     from Database.utils import timeToInt, timeToIntUTC, parseError
     from Database.Spotify import Spotify
 except ModuleNotFoundError:
     from Formatters.spotifyClient import Client
     from db import (SYNTHETIC_FALLBACK_REASON, RESTRICTED_FALLBACK_REASON, SKIP_THRESHOLD_MS,
-                    looksLikeSpotifyTrackId)
+                    looksLikeSpotifyTrackId,
+                    MUSICOLET_SYNTHETIC_TIME_ANCHOR as _MUSICOLET_SYNTHETIC_TIME_ANCHOR)
     from utils import timeToInt, timeToIntUTC, parseError
     from Spotify import Spotify
 
@@ -728,7 +730,7 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
     # deduped by the plays.UNIQUE constraint instead of creating a fresh batch
     # of fake plays every time. An updated file with a higher play count for a
     # track only adds the new tail of plays.
-    MUSICOLET_SYNTHETIC_TIME_ANCHOR = datetime.datetime(2000, 1, 1)
+    MUSICOLET_SYNTHETIC_TIME_ANCHOR = _MUSICOLET_SYNTHETIC_TIME_ANCHOR
     # The DB pins a legacy archive zone for an existing installation. Standalone
     # importers have no legacy rows and use UTC, never the mutable display zone.
     musicoletTimezone: datetime.tzinfo = datetime.timezone.utc
