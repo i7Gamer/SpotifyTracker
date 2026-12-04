@@ -311,6 +311,52 @@ run('a recovered poll forgets the earlier failures', async () => {
     'it must not give up on an import it is still successfully following: ' + message.textContent);
 });
 
+function malformedProgressResponse() {
+  return Promise.resolve({
+    ok: true, status: 200,
+    json: () => Promise.reject(new SyntaxError('not a JSON response')),
+  });
+}
+
+for (const [description, respond] of [
+  ['HTTP 200 whose JSON cannot be decoded', malformedProgressResponse],
+  ['HTTP 200 with an unrecognized progress payload', progressResponse({ status: 'unexpected', percentage: 99 })],
+]) {
+  run(description + ' counts toward the failure limit without changing the bar', async () => {
+    const bar = makeElement({ value: 10 });
+    const message = makeElement({ textContent: 'Import in progress: 10%' });
+    const calls = loadImportPage({
+      running: true, respond,
+      elements: { 'progress-bar': bar, 'progress-message': message },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    await drainRetries(calls);
+    assert.strictEqual(calls.fetched.length, 5);
+    assert.deepStrictEqual(calls.timeouts, [], 'stop polling after the final failure');
+    assert.match(message.textContent, /^Lost contact/);
+    assert.strictEqual(bar.value, 10, 'invalid progress cannot overwrite the last known value');
+  });
+}
+
+run('a usable progress response resets a streak of decoding failures', async () => {
+  const bar = makeElement();
+  const message = makeElement();
+  let attempt = 0;
+  const calls = loadImportPage({
+    running: true,
+    respond: () => (++attempt === 5
+      ? progressResponse({ status: 'running', percentage: 25, message: 'Parsing' })()
+      : malformedProgressResponse()),
+    elements: { 'progress-bar': bar, 'progress-message': message },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  await drainRetries(calls, 12);
+  assert.strictEqual(calls.fetched.length, 10, 'four invalid responses, one usable, then five invalid responses');
+  assert.deepStrictEqual(calls.timeouts, []);
+  assert.match(message.textContent, /^Lost contact/);
+  assert.strictEqual(bar.value, 25);
+});
+
 (async () => {
   for (const { name, fn } of results) {
     try {

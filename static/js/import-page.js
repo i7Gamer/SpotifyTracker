@@ -19,6 +19,7 @@
   var IDLE_POLL_MS = 5000;      //< queued/unknown: slower, it may not have started yet
   var UNAUTHORIZED_STATUS = 401;          //< the only non-2xx /import-progress answers by design
   var MAX_CONSECUTIVE_POLL_ERRORS = 5;    //< then say so, rather than poll a dead endpoint forever
+  var PROGRESS_STATUSES = ['idle', 'queued', 'running', 'complete', 'failed'];
 
   var consecutivePollErrors = 0;
 
@@ -62,9 +63,15 @@
         retryOrGiveUp();
         return;
       }
-      consecutivePollErrors = 0;   //< the cap counts CONSECUTIVE failures
       var progress = await response.json();
-      progressBar.value = progress.percentage || 0;
+      if (!progress || !PROGRESS_STATUSES.includes(progress.status) ||
+          !Number.isFinite(progress.percentage) || typeof progress.message !== 'string') {
+        throw new TypeError('Unexpected import progress response');
+      }
+      // A gateway can return an HTML page (or unrelated JSON) with HTTP 200.
+      // Only a usable status breaks the streak; keep the last good display.
+      consecutivePollErrors = 0;
+      progressBar.value = progress.percentage;
       if (progress.status === 'running') {
         progressMessage.textContent = 'Import in progress: ' + progress.percentage + '% — ' + progress.message;
         setTimeout(fetchProgress, RUNNING_POLL_MS);
