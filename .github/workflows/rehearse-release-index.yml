@@ -1,0 +1,164 @@
+# One-off #70 rehearsal. Do not merge this workflow into the product branch.
+name: Rehearse release index on loopback
+
+on:
+  pull_request:
+    branches: [ci/spotify-release-index-validation]
+    paths:
+      - .github/workflows/rehearse-release-index.yml
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/rehearse-spotify-release-index-70'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      registry:
+        # Official registry:3 image, with only the runner loopback port exposed.
+        image: registry:3@sha256:29172d09b5bc18e830ee72cb587f969766f6305b479daacab52575e1bbc27469
+        ports: ['127.0.0.1:5000:5000']
+    env:
+      VALIDATOR_HEAD: b7f8037070149beb4fa645ec7ba4dfa33f744a23
+      IMAGE: 127.0.0.1:5000/rehearsal/index
+    steps:
+      - name: Check out only the exact release validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: b7f8037070149beb4fa645ec7ba4dfa33f744a23
+          persist-credentials: false
+          sparse-checkout: /tools/publish_release_index.py
+          sparse-checkout-cone-mode: false
+
+      - name: Check provenance and local registry
+        env:
+          BASE_HEAD: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$BASE_HEAD" = "$VALIDATOR_HEAD"
+          test "$(git rev-parse HEAD)" = "$VALIDATOR_HEAD"
+          sha256sum tools/publish_release_index.py
+          curl --noproxy '*' --fail --silent --show-error --max-time 3 --retry 8 \
+            --retry-connrefused --retry-delay 1 http://127.0.0.1:5000/v2/
+
+      - name: Set up Buildx on the same loopback network
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver: docker-container
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."127.0.0.1:5000"]
+              http = true
+
+      - name: Build two scratch fixtures and push only by digest to loopback
+        id: build
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx version
+          docker buildx inspect
+          context="$RUNNER_TEMP/fixture"
+          mkdir -p "$context"
+          printf 'FROM scratch\nCOPY marker /marker\n' > "$context/Dockerfile"
+          for arch in amd64 arm64; do
+            printf 'release-index rehearsal %s\n' "$arch" > "$context/marker"
+            meta="$RUNNER_TEMP/$arch.json"
+            docker buildx build --platform "linux/$arch" --provenance=false --sbom=false \
+              --output "type=image,name=$IMAGE,push-by-digest=true,name-canonical=true,push=true" \
+              --metadata-file "$meta" "$context"
+            digest=$(jq -er '."containerimage.digest" | strings | select(test("^sha256:[0-9a-f]{64}$"))' "$meta")
+            mkdir -p "$RUNNER_TEMP/markers/digest-$arch"
+            touch "$RUNNER_TEMP/markers/digest-$arch/${digest#sha256:}"
+            printf '%s=%s\n' "$arch" "$digest" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Hand off the amd64 marker
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digest-amd64
+          path: ${{ runner.temp }}/markers/digest-amd64/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Hand off the arm64 marker
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digest-arm64
+          path: ${{ runner.temp }}/markers/digest-arm64/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Download the two separate artifacts as in the release job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: digest-*
+          path: ${{ runner.temp }}/downloaded
+          merge-multiple: false
+
+      - name: Reject swapped artifacts before moving the tag, then publish both correct digests
+        timeout-minutes: 3
+        env:
+          AMD: ${{ steps.build.outputs.amd64 }}
+          ARM: ${{ steps.build.outputs.arm64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          validator="$GITHUB_WORKSPACE/tools/publish_release_index.py"
+          cd "$RUNNER_TEMP"
+          test "$AMD" != "$ARM"
+          test -f "downloaded/digest-amd64/${AMD#sha256:}"
+          test -f "downloaded/digest-arm64/${ARM#sha256:}"
+          api=http://127.0.0.1:5000/v2/rehearsal/index
+          accept='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+          get() { curl --noproxy '*' -fsS --max-time 10 -H "Accept: $accept" "$api/$1"; }
+          digest_of() { sha256sum "$1" | cut -d ' ' -f 1 | sed 's/^/sha256:/'; }
+
+          # Verify blob metadata through the registry independently of Buildx's preview.
+          for pair in "amd64=$AMD" "arm64=$ARM"; do
+            arch=${pair%%=*}
+            digest=${pair#*=}
+            get "manifests/$digest" > "$arch.raw"
+            test "$(digest_of "$arch.raw")" = "$digest"
+            config=$(jq -er '.config.digest | select(test("^sha256:[0-9a-f]{64}$"))' "$arch.raw")
+            get "blobs/$config" | jq -e --arg arch "$arch" '.os == "linux" and .architecture == $arch' >/dev/null
+          done
+
+          # Seed a different, single-arch tag so a premature index write is observable.
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:held" "$IMAGE@$AMD"
+          get manifests/held > before.raw
+          test "$(digest_of before.raw)" = "$AMD"
+          mkdir swapped
+          cp -R downloaded/digest-arm64 swapped/digest-amd64
+          cp -R downloaded/digest-amd64 swapped/digest-arm64
+          if python3 "$validator" swapped "$IMAGE" held >reject.log 2>&1; then
+            echo 'Unexpected success for swapped artifacts' >&2
+            exit 1
+          else
+            rc=$?
+          fi
+          cat reject.log
+          test "$rc" -eq 1
+          grep -Fxq 'Release index validation failed: Index digest/platform pairs do not match the per-architecture build outputs.' reject.log
+          get manifests/held > after-rejection.raw
+          cmp before.raw after-rejection.raw
+
+          python3 "$validator" downloaded "$IMAGE" held
+          get manifests/held > accepted.raw
+          jq -e --arg amd "$AMD" --arg arm "$ARM" '
+            .schemaVersion == 2 and
+            (([.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort)
+             == [["linux","amd64",$amd],["linux","arm64",$arm]])
+          ' accepted.raw >/dev/null
+          accepted=$(digest_of accepted.raw)
+          test "$accepted" != "$AMD"
+          {
+            echo '### Loopback release-index rehearsal'
+            printf 'Validator: `%s`\n\n' "$VALIDATOR_HEAD"
+            printf 'linux/amd64: `%s`  \nlinux/arm64: `%s`\n\n' "$AMD" "$ARM"
+            printf 'Swapped markers: refused (exit 1); tag stayed `%s` byte-for-byte.\n\n' "$AMD"
+            printf 'Correct markers: tag moved to `%s`; registry returned exactly both digest/platform pairs.\n' "$accepted"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
