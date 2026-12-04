@@ -12,13 +12,21 @@ from conftest import DatabaseTestCase, normalizeTrackForTest, rawSpotifyTrackFor
 from tests._app_factory import makeApp
 from Database import utils
 from Database.Importers.StreamingHistoryImporter import Importer
-from Database.queries.settings import MUSICOLET_ARCHIVE_TIMEZONE_KEY
+from Database.queries.settings import (
+    MUSICOLET_ARCHIVE_TIMEZONE_KEY,
+    MUSICOLET_LEGACY_TZ_ENV,
+    MUSICOLET_OFFSET_PREFIX,
+)
 
 TRACK_ID = "t1"
 SECOND_TRACK_ID = "t2"
 PLAY_DURATION_MS = 200_000
 PLAY_SPACING_SECONDS = PLAY_DURATION_MS // 1000
 ANCHOR = datetime.datetime(2000, 1, 1)
+EPOCH_JUNK_STAMP = 100
+MODERN_SPOTIFY_START = 1_700_000_000
+EXPECTED_OFFSET_LIMIT = datetime.timedelta(hours=14)
+OUTSIDE_WINDOW_MARGIN = datetime.timedelta(seconds=1)
 HEADER = "FILE_PATH,TITLE,ARTIST,ALBUM,ALBUM_ARTIST,COMPOSER,GENRE,YEAR,DURATION_MS,PLAY_COUNT"
 
 
@@ -172,6 +180,64 @@ class TestMusicoletArchiveClock(DatabaseTestCase):
         self.assertEqual(db.repo.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY), "UTC")
         self.assertEqual(self._stamps(db), [utcAnchor, utcAnchor + PLAY_SPACING_SECONDS, spotifyBoundary.timestamp()])
 
+    def test_epoch_junk_and_modern_spotify_history_allow_first_csv_import_in_utc(self):
+        db = self._makeDb({}, [])
+        spotifyEnd = datetime.datetime.fromtimestamp(
+            MODERN_SPOTIFY_START + PLAY_SPACING_SECONDS, datetime.timezone.utc)
+        spotifyFile = self._spotifyFile(spotifyEnd.isoformat())
+        with patch.object(utils, "tz", ZoneInfo("America/New_York")), patch.dict(os.environ):
+            os.environ.pop(MUSICOLET_LEGACY_TZ_ENV, None)
+            self.assertEqual(self._importFile(db, spotifyFile), ["imported"])
+            db.repo.insertPlay(db.user, TRACK_ID, EPOCH_JUNK_STAMP, PLAY_DURATION_MS)
+            db.repo.commit()
+            self._boot(db)
+            before = self._archiveSnapshot(db)
+            self.assertIsNone(before[2])
+
+            self.assertEqual(self._importPlays(db, 2), ["imported"])
+
+        utcAnchor = int(ANCHOR.replace(tzinfo=datetime.timezone.utc).timestamp())
+        self.assertEqual(db.repo.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY), "UTC")
+        self.assertEqual(self._stamps(db), [
+            EPOCH_JUNK_STAMP, utcAnchor, utcAnchor + PLAY_SPACING_SECONDS, MODERN_SPOTIFY_START,
+        ])
+        self.assertEqual(self._archiveSnapshot(db)[0][:len(before[0])], before[0])
+        self.assertTrue(db.repo.isFileImported(db.user, hashlib.sha256(spotifyFile.encode()).hexdigest()))
+        self.assertTrue(db.repo.isFileImported(db.user, hashlib.sha256(self._musicCsv(2).encode()).hexdigest()))
+
+    def test_same_track_epoch_junk_does_not_hide_a_zurich_anchor(self):
+        db, oldStamp = self._legacyDb(ZoneInfo("Europe/Zurich"))
+        db.repo.insertPlay(db.user, TRACK_ID, EPOCH_JUNK_STAMP, PLAY_DURATION_MS)
+        db.repo.commit()
+        before = self._archiveSnapshot(db)
+        with patch.object(utils, "tz", ZoneInfo("America/New_York")), patch.dict(os.environ):
+            os.environ.pop(MUSICOLET_LEGACY_TZ_ENV, None)
+            self.assertEqual(self._importPlays(db, 2), ["imported"])
+
+        expectedOffset = datetime.timedelta(hours=1)
+        self.assertEqual(db.repo.getAppSetting(MUSICOLET_ARCHIVE_TIMEZONE_KEY),
+                         f"{MUSICOLET_OFFSET_PREFIX}{int(expectedOffset.total_seconds())}")
+        self.assertEqual(self._stamps(db), [
+            EPOCH_JUNK_STAMP, oldStamp, oldStamp + PLAY_SPACING_SECONDS,
+        ])
+        self.assertEqual(self._archiveSnapshot(db)[0][:len(before[0])], before[0])
+
+    def test_offset_limit_is_inclusive_but_just_outside_does_not_count(self):
+        for direction in (-1, 1):
+            offset = EXPECTED_OFFSET_LIMIT * direction
+            outside = offset + OUTSIDE_WINDOW_MARGIN * direction
+            with self.subTest(offset=offset):
+                db, oldStamp = self._legacyDb(datetime.timezone(offset))
+                self._seedLegacyTrack(db, datetime.timezone(outside), trackId=SECOND_TRACK_ID)
+                before = self._archiveSnapshot(db)
+                with patch.dict(os.environ):
+                    os.environ.pop(MUSICOLET_LEGACY_TZ_ENV, None)
+                    self.assertEqual(self._importPlays(db, 2), ["imported"])
+
+                self.assertEqual(db.repo.pinMusicoletArchiveTimezone().utcoffset(None), offset)
+                self.assertEqual(self._stamps(db), [oldStamp, oldStamp + PLAY_SPACING_SECONDS])
+                self.assertEqual(self._archiveSnapshot(db)[0][:len(before[0])], before[0])
+
     def test_explicit_legacy_zone_wins_over_a_different_inferred_offset(self):
         zurich, newYork = ZoneInfo("Europe/Zurich"), ZoneInfo("America/New_York")
         explicitDb, oldStamp = self._legacyDb(zurich)
@@ -187,17 +253,16 @@ class TestMusicoletArchiveClock(DatabaseTestCase):
         self.assertEqual(self._stamps(inferredDb), [oldStamp, oldStamp + PLAY_SPACING_SECONDS])
         self.assertEqual(inferredDb.repo.pinMusicoletArchiveTimezone().utcoffset(None), datetime.timedelta(hours=1))
 
-    def test_unaligned_or_out_of_range_offset_refuses_without_guessing(self):
-        for offset in (datetime.timedelta(hours=1, seconds=1), datetime.timedelta(hours=14, minutes=15)):
-            with self.subTest(offset=offset):
-                db, _ = self._legacyDb(datetime.timezone(offset))
-                db.repo.markFileImported(db.user, "retained-fixture-hash")
-                db.repo.commit()
-                before = self._archiveSnapshot(db)
-                with patch.dict(os.environ, {"MUSICOLET_LEGACY_TZ": ""}):
-                    self.assertEqual(self._importPlays(db, 2), ["failed"])
-                self.assertIn("MUSICOLET_LEGACY_TZ", db.readProgress()["message"])
-                self.assertEqual(self._archiveSnapshot(db), before)
+    def test_unaligned_offset_inside_anchor_window_refuses_without_guessing(self):
+        offset = datetime.timedelta(hours=1) + OUTSIDE_WINDOW_MARGIN
+        db, _ = self._legacyDb(datetime.timezone(offset))
+        db.repo.markFileImported(db.user, "retained-fixture-hash")
+        db.repo.commit()
+        before = self._archiveSnapshot(db)
+        with patch.dict(os.environ, {"MUSICOLET_LEGACY_TZ": ""}):
+            self.assertEqual(self._importPlays(db, 2), ["failed"])
+        self.assertIn("MUSICOLET_LEGACY_TZ", db.readProgress()["message"])
+        self.assertEqual(self._archiveSnapshot(db), before)
 
         # Contrast with a real fractional-hour zone; the step is not whole hours.
         offset = datetime.timedelta(hours=5, minutes=45)

@@ -140,12 +140,14 @@ database, its timezone does not change when you change `TZ` or a profile's
 display timezone. Fresh databases use UTC.
 
 On an upgraded database without a saved archive clock, the first new Musicolet
-CSV import checks the earliest pre-2006 play of each track in each account.
-If those timestamps all indicate the same UTC offset, in 15-minute steps and
-within ±14 hours, the app saves that fixed offset. If there are no pre-2006
-plays, it saves UTC. Existing plays are not rewritten.
+CSV import looks for plays within ±14 hours of 2000-01-01 00:00 UTC, the
+Musicolet timeline's starting point in UTC. It checks the earliest play in
+that window for each track in each account. If all of those indicate the
+same UTC offset in 15-minute steps, the app saves that fixed offset. If
+there are no plays in the window, it saves UTC. Existing plays are not
+rewritten.
 
-If the old timestamps disagree or do not indicate a valid offset, the CSV
+If the candidate timestamps disagree or do not indicate a valid offset, the CSV
 import is refused without changing your history. Before importing, set
 `MUSICOLET_LEGACY_TZ` to the original IANA timezone (for example
 `Europe/Zurich`) and restart. An explicit zone takes precedence while

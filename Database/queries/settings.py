@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import timedelta, timezone, tzinfo
 from os import environ
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -76,9 +76,6 @@ logger = logging.getLogger(__name__)
 
 MUSICOLET_ARCHIVE_TIMEZONE_KEY = "musicolet_archive_timezone"
 MUSICOLET_LEGACY_TZ_ENV = "MUSICOLET_LEGACY_TZ"
-# Spotify did not exist before this UTC cutoff. The earliest play in each
-# account's track sequence below it is the old Musicolet wall-clock anchor.
-MUSICOLET_LEGACY_CUTOFF_TS = datetime(2006, 1, 1, tzinfo=timezone.utc).timestamp()
 MUSICOLET_ANCHOR_UTC_TS = db.MUSICOLET_SYNTHETIC_TIME_ANCHOR.replace(tzinfo=timezone.utc).timestamp()
 MUSICOLET_OFFSET_STEP_SECONDS = int(timedelta(minutes=15).total_seconds())
 MUSICOLET_MAX_OFFSET_SECONDS = int(timedelta(hours=14).total_seconds())
@@ -103,12 +100,15 @@ def _storedMusicoletTimezone(value: str | None) -> tzinfo | None:
 
 
 def _inferMusicoletOffset(conn) -> int | None:
-    # Each account independently imported its own copy of the track, even if
-    # Spotify gave both copies the same ID. Keep both anchors as evidence.
+    # Filter before MIN: unrelated old plays cannot hide a real anchor.
+    # Keep accounts separate even when they share a Spotify track ID.
     starts = conn.execute("""
-        SELECT MIN(played_at) FROM plays WHERE played_at < ?
+        SELECT MIN(played_at) FROM plays WHERE played_at BETWEEN ? AND ?
         GROUP BY username, track_id
-    """, (MUSICOLET_LEGACY_CUTOFF_TS,))
+    """, (
+        MUSICOLET_ANCHOR_UTC_TS - MUSICOLET_MAX_OFFSET_SECONDS,
+        MUSICOLET_ANCHOR_UTC_TS + MUSICOLET_MAX_OFFSET_SECONDS,
+    ))
     offset = None
     for (stamp,) in starts:
         candidate = MUSICOLET_ANCHOR_UTC_TS - stamp
