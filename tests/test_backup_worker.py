@@ -117,6 +117,21 @@ class TestRunBackup(BackupWorkerTestCase):
 
         self.assertFalse(stale.exists())
 
+    def test_stale_partial_cleanup_keeps_manual_files_with_the_same_prefix(self):
+        backupDir = self.root / "Backups"
+        backupDir.mkdir()
+        prefix = backupModule.BACKUP_FILENAME_PREFIX
+        stale = backupDir / f"{prefix}20200101_000000.partial"
+        manual = backupDir / f"{prefix}20200101_000000_before_upgrade.partial"
+        stale.write_bytes(b"stale worker output")
+        manual.write_bytes(b"manual")
+
+        self._makeWorker().runBackup()
+
+        self.assertFalse(stale.exists())
+        self.assertTrue(manual.exists())
+        self.assertEqual(manual.read_bytes(), b"manual")
+
     def test_backup_captures_committed_but_uncheckpointed_wal_data(self):
         """Guards the exact risk runBackup() exists to avoid: a raw copy of
         just spotify_stats.db would miss rows sitting in the -wal file that
@@ -334,6 +349,29 @@ class TestRunBackup(BackupWorkerTestCase):
         worker.runBackup()
 
         self.assertTrue(unrelated.exists())
+
+    def test_rotation_keeps_annotated_and_invalid_timestamp_names(self):
+        backupDir = self.root / "Backups"
+        backupDir.mkdir()
+        prefix = backupModule.BACKUP_FILENAME_PREFIX
+        old = backupDir / f"{prefix}20250101_000000.db"
+        old.write_bytes(b"old worker snapshot")
+        manual = [
+            backupDir / f"{prefix}20250101_000000_before_upgrade.db",
+            backupDir / f"{prefix}20250230_010101.db",
+            backupDir / f"{prefix}20250101_10101.db",
+        ]
+        for path in manual:
+            path.write_bytes(b"manual")
+
+        written = self._makeWorker(retentionCount=1).runBackup()
+
+        self.assertTrue(written.exists())
+        self.assertFalse(old.exists())
+        for path in manual:
+            with self.subTest(name=path.name):
+                self.assertTrue(path.exists())
+                self.assertEqual(path.read_bytes(), b"manual")
 
     def test_zero_retention_rotates_nothing(self):
         """retentionCount=0 disables scheduled backups (isEnabled is False), so
