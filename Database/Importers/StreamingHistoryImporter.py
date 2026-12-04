@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 import csv
+import io
 import json
 import datetime
 import hashlib
@@ -108,17 +109,16 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
         which Database.importHistory treats as a failed import rather than
         silently succeeding."""
         export = export.lstrip("\ufeff")
-        # ONE normalized string for both the sniff and the slice. They used to
-        # disagree - the sniff stripped, the slice did not - so a leading
-        # newline had splitlines()[1:] drop the BLANK line and keep the HEADER
-        # as row 0. That row fails int(DURATION_MS) and books a
-        # droppedMalformed, which is an UNREADABLE_DROP_STAT_KEY, so the
-        # overwrite import refused the whole batch and told the user to
-        # re-export a file that was fine. See _expandMusicoletRows' docstring,
-        # which states this cannot happen.
+        # Use the same trimmed input to sniff and consume the header; a leading
+        # blank line must not leave the header to be counted as a malformed row.
         csvText = export.lstrip()
         if csvText.startswith("FILE_PATH,"):   #< Musicolet's CSV header
-            return csvText.splitlines()[1:], "musicoletPremium"   #< CSV: drop the header row
+            # Give csv.reader physical lines with their original terminators.
+            # splitlines() deletes quoted line breaks and counts separators
+            # such as U+2028 as record breaks even where CSV doesn't.
+            with io.StringIO(csvText, newline="") as lines:
+                next(lines)  #< fixed, single-line header
+                return list(lines), "musicoletPremium"
 
         try:
             entries = json.loads(export)
@@ -766,10 +766,8 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
         spans the dropped row's timestamps too, and its plays are deleted with
         nothing left to re-insert them.
 
-        The header row is NOT our problem: _convertToList strips it
-        (splitlines()[1:]) and coverage() is handed the same stripped list, so
-        `int("DURATION_MS")` never reaches the counter below. Were it to, every
-        well-formed Musicolet overwrite import would abort."""
+        _convertToList consumes the header before the rows reach this reader.
+        Otherwise `int("DURATION_MS")` would abort every Musicolet overwrite."""
         ### Data formatted in: FILE_PATH,TITLE,ARTIST,ALBUM,ALBUM_ARTIST,COMPOSER,GENRE,YEAR,DURATION_MS,PLAY_COUNT
         NAME = 1
         ARTISTS = 2
