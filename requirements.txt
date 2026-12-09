@@ -9,7 +9,7 @@ Flask-WTF==1.3.0
 # backwards-incompatible changes, its one deprecation is FFDH (asymmetric.dh,
 # unused here), and python:3.14-slim gets a prebuilt abi3 wheel so the image
 # still needs no compiler for it.
-cryptography==50.0.2
+cryptography==51.0.1
 # spotapi comes from TzurSoffer's fork, not PyPI, and is PINNED to a commit.
 #
 # It was previously installed only inside the Dockerfile ("pip uninstall spotAPI
