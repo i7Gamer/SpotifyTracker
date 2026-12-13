@@ -52,6 +52,7 @@ SHARE_LINK_EXPIRY_CHOICES = {
 # while still letting someone hand out a few links to different people
 # without having to revoke-then-recreate each time.
 SHARE_LINK_MAX_PER_BUCKET = 5
+COMPARE_FRIEND_PICK_LIMIT = 3             #< suggestions drawn only from the visible counterpart songs
 COMPARE_TOP_LIST_SIZE = 10                #< items per top-songs/artists/albums list shown on the Compare page
 COMPARE_OVERLAP_POOL_SIZE = 100           #< how deep each side's top songs/artists/albums lists are searched for taste-match overlap
 # Top Common Songs/Artists/Albums search a SEPARATE, deeper pool than

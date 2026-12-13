@@ -14,7 +14,7 @@ what most of this file is about:
   worth pinning - it does not error, it silently keeps stale content under a URL
   that already says otherwise.
 - the NARROW refresh survives. A Sort by change still asks for
-  ``?scope=sortable`` and gets the six individual lists and counterpart links, so
+  ``?scope=sortable`` and gets the six lists, picks and counterpart links, so
   the shared lists, taste match, genres and trend - the expensive half on long
   ranges - are not recomputed to render identically.
 - the URL updates by REPLACE, never push: an in-page filter change must not
@@ -60,6 +60,7 @@ HX_HEADERS = {"HX-Request": "true"}
 # have: htmx only complains about an oob element with no target, never about a
 # target with no oob element, so a forgotten region just keeps stale content.
 FULL_SWAP_REGION_IDS = (
+    "compareFriendPicks",
     "compareStatsTable",
     "compareSimilarities",
     "compareGenres",
@@ -76,8 +77,9 @@ FULL_SWAP_REGION_IDS = (
     "compareWithField",
 )
 
-# The narrow one: a Sort by change reorders only the individual my/their lists.
+# The narrow one: a Sort by change affects the individual lists and their picks.
 SORTABLE_REGION_IDS = (
+    "compareFriendPicks",
     "myTopSongsList", "theirTopSongsList",
     "myTopArtistsList", "theirTopArtistsList",
     "myTopAlbumsList", "theirTopAlbumsList",

@@ -57,6 +57,7 @@ class TestCompareRoute(AppTestCase):
     # by tests that only care whether/how-often something appears anywhere on
     # the page, not which specific region.
     _AJAX_HTML_FIELDS = (
+        "friendPicksHtml",
         "statsTableHtml", "similaritiesHtml", "genresHtml",
         "sharedArtistsHtml", "sharedSongsHtml", "sharedAlbumsHtml",
         "myTopSongsHtml", "theirTopSongsHtml",
@@ -1031,10 +1032,10 @@ class TestCompareRoute(AppTestCase):
         self.assertIsNotNone(data["sharedSongsHtml"])
         self.assertIsNotNone(data["sharedAlbumsHtml"])
 
-    def test_ajax_sortable_scope_returns_only_the_six_lists_and_skips_the_rest(self):
-        """A sortBy change moves only the six individual lists (see
+    def test_ajax_sortable_scope_returns_lists_and_picks_and_skips_the_rest(self):
+        """A sortBy change moves the six individual lists and picks (see
         _compare_sortable_lists.html), so the Sort by control asks for
-        scope=sortable and the server answers with exactly those six regions,
+        scope=sortable and the server answers with exactly those regions,
         skipping the shared lists, similarities, genres, taste match and trend
         it won't render - observable via the trend series queries never
         running."""
@@ -1044,6 +1045,7 @@ class TestCompareRoute(AppTestCase):
         _, data = self._ajax(client, "/compare?scope=sortable")
 
         self.assertEqual({key for key, value in data.items() if value is not None}, {
+            "friendPicksHtml",
             "myTopSongsHtml", "theirTopSongsHtml",
             "myTopArtistsHtml", "theirTopArtistsHtml",
             "myTopAlbumsHtml", "theirTopAlbumsHtml",

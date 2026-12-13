@@ -1,0 +1,26 @@
+{#- SPDX-FileCopyrightText: 2026 i7Gamer
+    SPDX-License-Identifier: AGPL-3.0-or-later -#}
+{% from '_compare_macros.html' import coverImg with context %}
+<section class="compare-picks" aria-labelledby="comparePicksHeading">
+  <h2 id="comparePicksHeading">Songs to try</h2>
+  {% if friendPicks %}
+    <p class="track-meta">From <span class="compare-user-theirs">{{ withUsername | displayName }}</span>’s Top Songs: tracks missing from your play history, featuring artists you’ve played.</p>
+    <ul class="track-summary-grid-3">
+      {% for song in friendPicks %}
+        <li class="track-summary-card">
+          {{ coverImg(song, username, 'song') }}
+          <div>
+            {% if song.url and song.url.startswith('https://open.spotify.com/track/') %}
+              <a class="compare-cell-link" href="{{ song.url }}" target="_blank" rel="noopener noreferrer">{{ song.name }} <span aria-hidden="true">↗</span><span class="visually-hidden"> on Spotify (opens in a new tab)</span></a>
+            {% else %}
+              <strong>{{ song.name }}</strong>
+            {% endif %}
+            <div class="track-meta">{{ song.artistsText }}</div>
+          </div>
+        </li>
+      {% endfor %}
+    </ul>
+  {% else %}
+    <p class="track-meta">No new songs from shared artists in this selection. Try a longer period or a larger Top list.</p>
+  {% endif %}
+</section>

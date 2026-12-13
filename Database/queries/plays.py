@@ -781,6 +781,45 @@ class PlayQueries:
         ).fetchall()
         return {r["track_id"] for r in rows}
 
+    def getRecordingEvidence(self, username: str, trackIds: list[str]) -> list[dict]:
+        """Identity metadata and a viewer-only play flag, never partner plays.
+
+        Start with the displayed candidates. Only a merge group can bridge
+        two different recording codes, so the recursive walk needs the seeds
+        and those groups, not every release in the catalog. UNION breaks
+        cycles. Add standalone releases sharing a reached code at the end:
+        a play on one of those also counts. Look up non-skips only, using
+        the existing (username, track_id) index, without a date cutoff.
+        """
+        if not trackIds:
+            return []
+        marks = ",".join("?" for _ in trackIds)
+        rows = self._conn().execute(
+            f"""
+            WITH RECURSIVE seeds(gid, code) AS (
+                SELECT COALESCE(canonical_id, id), TRIM(isrc) FROM tracks WHERE id IN ({marks})
+            ), links(gid, code) AS (
+                SELECT gid, code FROM seeds
+                UNION SELECT canonical_id, TRIM(isrc) FROM tracks WHERE canonical_id IS NOT NULL
+                UNION SELECT id, TRIM(isrc) FROM tracks
+                      WHERE id IN (SELECT canonical_id FROM tracks WHERE canonical_id IS NOT NULL)
+            ), reached(gid) AS (
+                SELECT gid FROM seeds
+                UNION
+                SELECT peer.gid FROM reached r JOIN links l ON l.gid=r.gid
+                JOIN links peer ON peer.code=l.code WHERE l.code <> ''
+            )
+            SELECT t.id, t.canonical_id AS canonicalId, t.isrc,
+                   EXISTS (SELECT 1 FROM plays p
+                           WHERE p.username=? AND p.track_id=t.id AND p.is_skip=0) AS played
+            FROM tracks t
+            WHERE COALESCE(t.canonical_id, t.id) IN (SELECT gid FROM reached)
+               OR TRIM(t.isrc) IN (SELECT code FROM links WHERE code <> '' AND gid IN (SELECT gid FROM reached))
+            """,
+            [*trackIds, username],
+        )
+        return [dict(row) for row in rows]
+
     def getPlayedArtistIds(self, username: str, artistIds: list[str]) -> set[str]:
         """The subset of `artistIds` this user has at least one play of a
         track crediting (any billing position) - the artist counterpart to

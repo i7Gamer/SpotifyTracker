@@ -1452,6 +1452,22 @@ class Database(MediaFetchMixin, ImportMixin, WorkerLifecycleMixin):
         Repository.getPlayedTrackIds."""
         return self.repo.getPlayedTrackIds(self.user, trackIds)
 
+    def getUnheardRecordingKeys(self, trackIds: list[str]) -> dict[str, str]:
+        """Only requested, unheard ids; one key per canonical/ISRC component.
+
+        Siblings can supply a missing code on either side. Use the listener's
+        transitive identity rule, not an artist, title or duration heuristic.
+        """
+        requested = set(trackIds)
+        evidence = self.repo.getRecordingEvidence(self.user, trackIds)
+        keys = {}
+        for key, rows in self._groupPlaysByIdentity(evidence).items():
+            if not any(row["played"] for row in rows):
+                for row in rows:
+                    if row["id"] in requested:
+                        keys[row["id"]] = key
+        return keys
+
     def getSongsCount(self, startDate: datetime.datetime = None, endDate: datetime.datetime = None,
                        searchQuery: str | None = None, trackIds: list[str] | None = None,
                        fullPlaysOnly: bool = False, sortBy: str | None = None) -> int:

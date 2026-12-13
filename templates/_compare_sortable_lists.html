@@ -1,7 +1,7 @@
 {#- SPDX-FileCopyrightText: 2026 i7Gamer
     SPDX-License-Identifier: AGPL-3.0-or-later -#}
 
-{# The six individual my/their Top lists and the counterpart links that carry
+{# The six individual my/their Top lists, song picks and the counterpart links that carry
    ?sortBy=. The stats table, chart, taste match, similarities and Top Common
    lists render byte-identical under any sortBy (see routes/compare.py), so the
    Sort by control asks for THIS fragment alone (?scope=sortable) and leaves the
@@ -34,6 +34,11 @@
   {% with items = listItems, section = listSection %}{% include '_wrapped_list.html' %}{% endwith %}
 </div>
 {% endfor %}
+
+{# Ranking by time can change which songs are visible, including zero picks. #}
+<div id="compareFriendPicks" hx-swap-oob="innerHTML">
+  {% include '_compare_friend_picks.html' %}
+</div>
 
 {# OOB-swap the counterpart picker so switching users carries the validated
    sort just applied to these lists into the next request. #}
