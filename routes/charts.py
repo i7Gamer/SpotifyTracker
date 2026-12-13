@@ -8,6 +8,8 @@ Extracted verbatim from app.py. Genre-gate/coverage helpers come from services/;
 the PAGE_SIZE / CHART_* constants come from config. Every stats/pagination/embed
 helper is reached through the dashboard instance.
 """
+import hashlib
+import json
 import logging
 
 from flask import render_template, redirect, request, url_for, session, jsonify, Response
@@ -15,7 +17,8 @@ from flask import render_template, redirect, request, url_for, session, jsonify,
 from config import (
     PAGE_SIZE, CHART_ARTIST_TREND_TOP_N, CHART_TOP_GENRES_LIMIT,
     CHART_MOST_SKIPPED_LIMIT, TOP_LIST_SORT_BY, MOVEMENT_SORT_BY,
-    MOVEMENT_MAX_PAGE, ON_THIS_DAY_YEARS_LIMIT,
+    MOVEMENT_MAX_PAGE, ON_THIS_DAY_YEARS_LIMIT, PLAYLIST_EXPORT_FORMATS,
+    TREND_FORGOTTEN_GAP_DAYS, TREND_FORGOTTEN_MIN_HISTORICAL_PLAYS, TREND_FORGOTTEN_MIX_LIMIT,
     LISTEN_TIME_HIDE_SECONDS_ABOVE_HOURS, RECOMMENDATION_ARTIST_LIMIT,
     RECOMMENDATION_GENRE_POOL, RECOMMENDATION_EXCLUDE_TOP_N,
     TOP_LIST_DEFAULT_WINDOW, HOURS_PER_DAY, BYTES_PER_KB, BYTES_PER_MB, BYTES_PER_GB,
@@ -29,6 +32,8 @@ from routes.pagination import positivePageArg as _positivePageArg
 from routes._auth import makeRequiresUser
 from dashboard.date_ranges import isSingleDayInterval
 from Database.database import Database
+from Database.db import SYNTHETIC_FALLBACK_REASON
+from services.export import resolvePlaylistFormat
 from Database.utils import dateToString, msToString
 from services.genre_gate import (
     emptyGenreCoverage, resolveGenreCoverage, genreGatePasses, resolveGenreDistribution,
@@ -1017,6 +1022,44 @@ def register(app, dashboard):
         return render_template("_dashboard_trends.html", username=username,
                                trends=db.getDashboardTrends())
     app.add_url_rule("/api/dashboard-trends", "dashboardTrends", dashboardTrends, methods=["GET"])
+
+    @requiresUser
+    def forgottenFavoritesPage(username, db):
+        """Private, on-demand mix. Never create a playlist on Spotify."""
+        tracks, localOnly = [], []
+        for track in db.getForgottenFavorites():
+            # URI-less imports have a fabricated id. Keep them visible, but
+            # never turn that id into a Spotify URI in a playlist file.
+            if track.get("created_reason") == SYNTHETIC_FALLBACK_REASON and not track.get("url"):
+                localOnly.append(track)
+            else:
+                tracks.append(track)
+
+        # Re-read the signed-in user's own mix on download. The digest isn't
+        # authorization: it just prevents silently substituting a changed mix
+        # after a play, a merge or an import. No track lists in URLs or cookies.
+        # Ignore unrelated background metadata changes (e.g. a new cover).
+        manifest = [
+            (t["id"], t["name"], [a["name"] for a in t["artists"]], (t["album"] or {}).get("name"),
+             t["isrc"], t["url"], t["fullPlays"], t["lastFullPlay"])
+            for t in tracks
+        ]
+        version = hashlib.sha256(json.dumps([username, manifest]).encode()).hexdigest()
+        fmt = request.args.get("format")
+        if fmt is not None and tracks and request.args.get("version") == version:
+            if fmt not in PLAYLIST_EXPORT_FORMATS:
+                fmt = "csv"
+            generator, mimetype = resolvePlaylistFormat(tracks, fmt, title="Forgotten Favorites")
+            response = Response(generator, mimetype=mimetype)
+            response.headers["Content-Disposition"] = f'attachment; filename="forgotten-favorites.{fmt}"'
+            return response
+
+        return render_template(
+            "forgotten_favorites.html", username=username, tracks=tracks, localOnly=localOnly,
+            version=version, changed=fmt is not None, limit=TREND_FORGOTTEN_MIX_LIMIT,
+            minPlays=TREND_FORGOTTEN_MIN_HISTORICAL_PLAYS, gapDays=TREND_FORGOTTEN_GAP_DAYS,
+        ), 409 if fmt is not None else 200
+    app.add_url_rule("/forgotten-favorites", "forgottenFavoritesPage", forgottenFavoritesPage, methods=["GET"])
 
     @requiresUser
     def topSongsPage(username, db):

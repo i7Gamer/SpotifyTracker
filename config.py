@@ -289,6 +289,7 @@ TREND_REDISCOVERY_MIN_HISTORICAL_PLAYS = 3
 # from). Kept equal to TREND_OBSESSION_DAYS but named separately so tuning the
 # obsession window can't silently move rediscovery's boundary.
 TREND_REDISCOVERY_RECENT_DAYS = 7
+TREND_FORGOTTEN_MIX_LIMIT = 20
 TREND_FORGOTTEN_GAP_DAYS = 180
 TREND_FORGOTTEN_MIN_HISTORICAL_PLAYS = 2   #< see TREND_OBSESSION_MIN_PLAYS
 # Rediscovery degrades on the gap instead, since its play floor is already low:

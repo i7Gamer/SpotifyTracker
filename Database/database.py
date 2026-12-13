@@ -1661,6 +1661,18 @@ class Database(MediaFetchMixin, ImportMixin, WorkerLifecycleMixin):
             entry["yearsAgo"] = today.year - entry["year"]
         return result
 
+    def getForgottenFavorites(self, now_ts: float | None = None) -> list[dict]:
+        """Hydrate the mix once in bulk, retaining the query's rank order."""
+        rows = self.repo.getForgottenFavoritesRaw(self.user, now_ts)
+        tracks = self.repo.getTracksByIds([row["track_id"] for row in rows])
+        result = []
+        for row in rows:
+            song = tracks.get(row["track_id"])
+            if song:
+                last = convertToDatetime(row["last_played_at"], tz=self.tz)
+                result.append({**song, "fullPlays": row["total_plays"], "lastFullPlay": last.date().isoformat()})
+        return result
+
     def getDashboardTrends(self, now_ts: float | None = None) -> dict[str, dict | None]:
         """Fetch dashboard trend insights (Obsession, Rediscovery or its Fresh
         Find fallback, Forgotten Favorite) with song metadata."""

@@ -1,0 +1,42 @@
+{#- SPDX-FileCopyrightText: 2026 i7Gamer
+    SPDX-License-Identifier: AGPL-3.0-or-later -#}
+
+{% extends "layout.html" %}
+{% block title %}Forgotten Favorites - {{ super() }}{% endblock %}
+{% block content %}
+  <section class="hero">
+    <div class="hero-content">
+      <h1>Forgotten Favorites</h1>
+      <p>At least {{ minPlays }} full plays, none in the last {{ gapDays }} days.
+        Up to {{ limit }} songs, most played first.</p>
+    </div>
+  </section>
+
+  {% if changed %}
+    <p class="empty-state" role="alert">Your mix has changed. Nothing was downloaded.
+      Review the current list before downloading.</p>
+  {% endif %}
+  {% if tracks %}
+    <h2>Your mix · {{ tracks|length }} song{{ 's' if tracks|length != 1 else '' }}</h2>
+    {% with downloadId = 'forgottenPlaylistFormat',
+            downloadUrl = url_for('forgottenFavoritesPage', version=version),
+            downloadLabel = 'Download' %}
+      {% include '_playlist_download.html' %}
+    {% endwith %}
+    <p>This saves a file, not a playlist on Spotify.</p>
+    <section class="track-list" aria-label="Your mix">
+      {% with items=tracks, section='forgotten_favorites' %}{% include '_wrapped_list.html' %}{% endwith %}
+    </section>
+  {% elif not localOnly %}
+    <p class="empty-state">No forgotten favorites right now. Check back when an old favorite has had a longer break.</p>
+  {% endif %}
+
+  {% if localOnly %}
+    <h2>In your history only</h2>
+    <p>Imported songs without a Spotify ID stay out of the downloadable mix.</p>
+    <section class="track-list" aria-label="In your history only">
+      {% with items=localOnly, section='forgotten_favorites' %}{% include '_wrapped_list.html' %}{% endwith %}
+    </section>
+  {% endif %}
+  <a class="button" href="{{ url_for('dashboard', _anchor='dashboardTrendsContainer') }}">← Dashboard</a>
+{% endblock %}
