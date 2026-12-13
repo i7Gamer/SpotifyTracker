@@ -32,7 +32,7 @@ from routes.pagination import positivePageArg as _positivePageArg
 from routes._auth import makeRequiresUser
 from dashboard.date_ranges import isSingleDayInterval
 from Database.database import Database
-from Database.db import SYNTHETIC_FALLBACK_REASON
+from Database.db import SYNTHETIC_FALLBACK_REASON, looksLikeSpotifyTrackId
 from services.export import resolvePlaylistFormat
 from Database.utils import dateToString, msToString
 from services.genre_gate import (
@@ -1028,10 +1028,11 @@ def register(app, dashboard):
         """Private, on-demand mix. Never create a playlist on Spotify."""
         tracks, localOnly = [], []
         for track in db.getForgottenFavorites():
-            # URI-less imports have a fabricated id. Keep them visible, but
-            # never turn that id into a Spotify URI in a playlist file.
-            if track.get("created_reason") == SYNTHETIC_FALLBACK_REASON and not track.get("url"):
-                localOnly.append(track)
+            # A JSON restore can give an offline surrogate a Spotify-looking
+            # URL. Check the fallback id itself, and hide the bogus link only
+            # on this card. Unavailable tracks with real ids still export.
+            if track.get("created_reason") == SYNTHETIC_FALLBACK_REASON and not looksLikeSpotifyTrackId(track["id"]):
+                localOnly.append({**track, "url": ""})
             else:
                 tracks.append(track)
 

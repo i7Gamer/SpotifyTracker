@@ -4,6 +4,7 @@
 """One signed-in user's on-demand mix, from plays to each playlist format."""
 import csv
 import io
+import json
 import re
 from datetime import datetime
 from pathlib import Path
@@ -14,6 +15,9 @@ from zoneinfo import ZoneInfo
 from _app_factory import AppTestCase
 from conftest import RecordingConnection, makeDatabaseWithData, normalizeTrackForTest
 from Database.db import SYNTHETIC_FALLBACK_REASON
+from Database.Importers.StreamingHistoryImporter import Importer
+from Database.Spotify import Spotify
+from services.export import generateJsonExport
 
 DAY = 86400
 # 00:30 the following day for this listener.
@@ -151,6 +155,50 @@ class TestForgottenFavorites(AppTestCase):
         root = ElementTree.fromstring(files["xspf"])
         self.assertEqual([(row.findtext("{*}location"), row.findtext("{*}title"))
                           for row in root.findall(".//{*}track")], expected)
+
+    def test_offline_song_stays_history_only_after_json_restore(self):
+        source = makeDatabaseWithData(Path(":memory:"), {}, [], username="archive")
+        self.addCleanup(source.repo.connectionManager.close)
+        rows = [{
+            "ts": f"2023-01-0{day}T00:00:00Z", "ms_played": 200000,
+            "master_metadata_track_name": "Offline song", "master_metadata_album_artist_name": "Artist",
+            "master_metadata_album_album_name": "Offline album", "spotify_track_uri": None,
+        } for day in (1, 2)]
+        with (patch.object(Spotify, "login", return_value=False),
+              patch.object(Importer, "_fetchTrackMeta", side_effect=ValueError("no search results")),
+              patch.object(source, "saveImagesFromTrack"), patch.object(self.db, "saveImagesFromTrack")):
+            source.importHistoryBatch([json.dumps(rows)], overwriteRange=False)
+            self.db.importHistoryBatch(["".join(generateJsonExport(source))], overwriteRange=False)
+
+        html = self.client().get(MIX).get_data(as_text=True)
+        self.assertIn("Offline song", html)
+        self.assertIn("In your history only", html)
+        self.assertNotIn("Open in Spotify", html)
+        self.assertNotIn("js-playlist-download", html)
+
+    def test_only_fallback_with_a_spotify_id_gets_a_link_and_export(self):
+        localId = "abcdef01" * 4
+        realId = "track00000000000000001"
+        base = "https://open.spotify.com/track/"
+        self.seed(localId, name="Offline", created_reason=SYNTHETIC_FALLBACK_REASON, url=base + localId)
+        self.seed(realId, name="Unlisted", created_reason=SYNTHETIC_FALLBACK_REASON, url=base + realId)
+        client = self.client()
+        songs = self.db.getForgottenFavorites()
+        with patch.object(self.db, "getForgottenFavorites", return_value=songs):
+            html = client.get(MIX).get_data(as_text=True)
+        self.assertEqual({s["id"]: s["url"] for s in songs}, {localId: base + localId, realId: base + realId})
+        self.assertIn("Your mix · 1 song</h2>", html)
+        self.assertIn("Offline</h3>", html)
+        self.assertNotIn(base + localId, html)
+        self.assertIn(f'href="{base + realId}"', html)
+        url = re.search(r'data-export-url="([^"]+)"', html).group(1)
+        for fmt in ("csv", "m3u", "xspf"):
+            download = client.get(url + "&format=" + fmt)
+            self.assertEqual(download.status_code, 200)
+            data = download.get_data(as_text=True)
+            self.assertIn("spotify:track:" + realId, data)
+            self.assertNotIn(localId, data)
+            self.assertNotIn("Offline", data)
 
     def test_changed_mix_requires_a_fresh_preview_before_downloading(self):
         self.seed("one")
