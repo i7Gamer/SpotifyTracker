@@ -4569,6 +4569,7 @@ html.theme-red {
 }
 
 .streak-calendar-scroll {
+  --day-size: 24px;
   overflow-x: auto;
   margin-top: 10px;
   padding-bottom: 4px;
@@ -4576,7 +4577,7 @@ html.theme-red {
 
 .streak-calendar-months {
   display: grid;
-  grid-template-columns: repeat(var(--weeks), 13px);
+  grid-template-columns: repeat(var(--weeks), var(--day-size));
   gap: 3px;
   margin-bottom: 4px;
   min-width: max-content;
@@ -4591,16 +4592,16 @@ html.theme-red {
 
 .streak-calendar-grid {
   display: grid;
-  grid-template-columns: repeat(var(--weeks), 13px);
-  grid-template-rows: repeat(7, 13px);
+  grid-template-columns: repeat(var(--weeks), var(--day-size));
+  grid-template-rows: repeat(7, var(--day-size));
   grid-auto-flow: column;   /* cells emitted week-by-week fill top-to-bottom */
   gap: 3px;
   min-width: max-content;
 }
 
 .streak-calendar-day {
-  width: 13px;
-  height: 13px;
+  width: var(--day-size, 13px);
+  height: var(--day-size, 13px);
   border-radius: 3px;
   background: var(--border);   /* level 0 = no plays */
 }
@@ -4614,23 +4615,38 @@ html.theme-red {
 .streak-calendar-day.is-future { background: transparent; }
 .streak-calendar-day.is-today { outline: 1px solid var(--accent); outline-offset: 1px; }
 
+/* An inset ring stays visible at both ends of the phone scroller. */
+.streak-calendar-day[tabindex="0"] {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
+}
+
+/* A focused day should also be distinct from the current selection at rest. */
+.streak-calendar-day:focus-visible {
+  box-shadow: inset 0 0 0 4px var(--background);
+  border-radius: 50%;
+}
+
+.streak-calendar-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  font-size: 0.9rem;
+}
+
 .streak-calendar-legend {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin-top: 8px;
+  margin-right: auto;
   font-size: 0.75rem;
   color: var(--muted);
 }
 
-/* On desktop the grid stretches to fill the panel instead of sitting at a fixed
-   ~13px-per-cell width with dead space on the right: the week columns become
-   flexible (1fr) and each cell grows to fill its column (rows stay 13px, so the
-   cells end up near-square). The month header shares the same column track so
-   its labels stay aligned. Narrower screens keep the fixed-size, horizontally
-   scrollable grid above; the cell-width override is scoped to the grid so the
-   legend swatches keep their 13px size. */
-@media (min-width: 901px) {
+/* On desktop the grid stretches to fill the panel. Touch screens keep
+   scrollable 24px targets, even in landscape. */
+@media (min-width: 901px) and (pointer: fine) {
   .streak-calendar-months,
   .streak-calendar-grid {
     grid-template-columns: repeat(var(--weeks), minmax(0, 1fr));
@@ -4641,6 +4657,7 @@ html.theme-red {
      overflow-x: auto would instead clip the rightmost cells (and trip a
      scrollbar) the moment the content is even a hair wider than the box. */
   .streak-calendar-scroll {
+    --day-size: 13px;
     overflow-x: visible;
   }
 

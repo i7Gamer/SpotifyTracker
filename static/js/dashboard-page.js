@@ -4,7 +4,7 @@
 // The dashboard: what is left of its browser logic once htmx owns the
 // request/swap layer (see templates/tracks.html for the attributes), plus the
 // two things htmx could not take - the now-playing poll and the
-// listening-calendar tooltip.
+// listening calendar.
 //
 // Extracted from tracks.html so it can be linted - it was the single largest
 // unlinted file in the project. USERNAME stays behind as a data island because
@@ -668,14 +668,92 @@ document.body.addEventListener('htmx:sendError', reportDeferredCardFailure);
     if (tip) tip.style.display = 'none';
   }
 
-  // Build the date from its parts so the label doesn't slip a day in
-  // timezones behind UTC (new Date("2026-07-20") parses as UTC midnight).
+  // Format the profile's calendar date as-is, even if the browser is in
+  // another time zone. Never turn this label back into a filter timestamp.
+  var formatter = new Intl.DateTimeFormat(undefined, {
+    weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC'
+  });
+
   function formatDay(iso) {
-    var p = iso.split('-');
-    var d = new Date(+p[0], (+p[1]) - 1, +p[2]);
-    return d.toLocaleDateString(undefined,
-      { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    return formatter.format(new Date(iso + 'T00:00:00Z'));
   }
+
+  // One tab stop for the whole year. Weeks are columns, Monday first; the
+  // future placeholders at the end have neither a link nor a data-date.
+  var days = Array.from(grid.querySelectorAll('a[data-date]'));
+  var selected = grid.querySelector('[tabindex="0"]') || days[days.length - 1];
+  var selection = byId('calendarSelection');
+  var historyLink = byId('calendarHistory');
+  var prefix = '#listening-';
+  if (!selected || !selection || !historyLink) return;
+
+  function select(cell) {
+    selected.tabIndex = -1;
+    selected = cell;
+    selected.tabIndex = 0;
+    selection.textContent = formatDay(cell.dataset.date) + ' · ' +
+      calendarTooltipLabel(cell.dataset.count, cell.dataset.time);
+    historyLink.href = cell.href;
+    historyLink.hidden = false;
+  }
+
+  // Mark the existing dashboard entry, never add a Back step per selection.
+  // Only a date travels in the fragment, not an account or listening data.
+  function remember() {
+    var fragment = prefix + selected.dataset.date;
+    if (location.hash !== fragment) history.replaceState(history.state, '', fragment);
+  }
+
+  function restore() {
+    var day = days.find(function (cell) {
+      return prefix + cell.dataset.date === location.hash;
+    });
+    if (!day) return;  // unrelated anchors and days outside this year's grid
+    select(day);
+    day.focus({ preventScroll: true });
+    day.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+
+  select(selected);
+  // Show the newest weeks first on phones without scrolling the page.
+  grid.parentElement.scrollLeft = grid.parentElement.scrollWidth;
+  window.addEventListener('pageshow', restore);
+  window.addEventListener('hashchange', restore);
+
+  grid.addEventListener('keydown', function (evt) {
+    if (evt.altKey || evt.metaKey || evt.ctrlKey || evt.shiftKey) return;
+    var index = days.indexOf(evt.target);
+    if (index < 0) return;
+    switch (evt.key) {
+      case 'ArrowUp': index--; break;
+      case 'ArrowDown': index++; break;
+      case 'ArrowLeft': index -= 7; break;
+      case 'ArrowRight': index += 7; break;
+      case 'Home': index = 0; break;
+      case 'End': index = days.length - 1; break;
+      default: return;
+    }
+    evt.preventDefault();
+    hideTooltip();
+    if (days[index]) days[index].focus();
+  });
+  grid.addEventListener('focusin', function (evt) {
+    if (evt.target.matches('a[data-date]')) select(evt.target);
+  });
+  grid.addEventListener('click', function (evt) {
+    var cell = evt.target.closest('a[data-date]');
+    if (!cell || evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return;
+    hideTooltip();
+    select(cell);
+    remember();
+    // Touch previews the small cell first; the 44px link opens History.
+    // Preserve direct clicks, Enter and assistive-tech activation.
+    if (evt.pointerType === 'touch' ||
+        (!evt.pointerType && evt.detail && window.matchMedia('(pointer: coarse)').matches)) {
+      evt.preventDefault();
+    }
+  });
+  historyLink.addEventListener('click', remember);
 
   //< bound once at load: the calendar is unfiltered, so it is never swapped
   grid.addEventListener('mousemove', function (evt) {
