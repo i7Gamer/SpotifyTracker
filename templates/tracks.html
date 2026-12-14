@@ -136,21 +136,39 @@
             <span class="streak-calendar-month" style="grid-column: {{ m.weekIndex + 1 }};">{{ m.label }}</span>
             {% endfor %}
           </div>
-          <div class="streak-calendar-grid" role="img"
-               aria-label="Daily listening over the past year, {{ listeningCalendar.activeDays }} active days">
+          {# Reuse History's inclusive custom dates. Build the fixed part once,
+             not a Flask URL per day. The dates are ISO strings from the
+             listener's calendar, never browser-local timestamps. #}
+          {% set historyUrl = url_for('history', interval='custom') %}
+          <div class="streak-calendar-grid" role="toolbar"
+               aria-label="Daily listening over the past year" aria-describedby="calendarHelp">
             {% for week in listeningCalendar.weeks %}{% for cell in week %}
-            <span class="streak-calendar-day{% if cell.future %} is-future{% endif %}{% if cell.today %} is-today{% endif %}"
-                  data-level="{{ cell.level }}"{% if not cell.future %}
-                  data-count="{{ cell.count }}" data-date="{{ cell.date }}"{% endif %}{% if cell.timeText %}
-                  data-time="{{ cell.timeText }}"{% endif %}></span>
+            {% if cell.future %}
+            <span class="streak-calendar-day is-future" aria-hidden="true"></span>
+            {% else %}
+            <a class="streak-calendar-day{% if cell.today %} is-today{% endif %}"
+               href="{{ historyUrl }}&amp;startDate={{ cell.date }}&amp;endDate={{ cell.date }}"
+               tabindex="{{ 0 if cell.today else -1 }}"{% if cell.today %} aria-current="date"{% endif %}
+               aria-label="{{ cell.date }}, {{ cell.count }} {{ 'play' if cell.count == 1 else 'plays' }}{% if cell.timeText %}, {{ cell.timeText }}{% endif %}"
+               data-level="{{ cell.level }}" data-count="{{ cell.count }}" data-date="{{ cell.date }}"{% if cell.timeText %}
+               data-time="{{ cell.timeText }}"{% endif %}></a>
+            {% endif %}
             {% endfor %}{% endfor %}
           </div>
         </div>
-        <div class="streak-calendar-legend">
-          <span>Less</span>
-          {% for lvl in range(0, 5) %}<span class="streak-calendar-day" data-level="{{ lvl }}"></span>{% endfor %}
-          <span>More</span>
+        <div class="streak-calendar-footer">
+          <div class="streak-calendar-legend">
+            <span>Less</span>
+            {% for lvl in range(0, 5) %}<span class="streak-calendar-day" data-level="{{ lvl }}"></span>{% endfor %}
+            <span>More</span>
+          </div>
+          <span id="calendarSelection"></span>
+          <a class="button" id="calendarHistory" aria-describedby="calendarSelection" hidden>View History</a>
         </div>
+        <p class="streak-calendar-sub" id="calendarHelp">
+          <span class="visually-hidden">Use up and down arrows for days, left and right for weeks. Press Enter for history.</span>
+          Calendar counts partial plays but not skips. History starts with full plays only.
+        </p>
       </div>
       {% endif %}
 
