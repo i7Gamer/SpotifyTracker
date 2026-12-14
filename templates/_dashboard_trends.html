@@ -69,6 +69,7 @@
   <h2>🕰️ Forgotten Favorite</h2>
   {% if trends and trends.forgotten %}
     {{ trendItem(trends.forgotten, username) }}
+    <a class="button button-small" href="{{ url_for('forgottenFavoritesPage') }}">View Forgotten Favorites Mix</a>
   {% else %}
     <p class="dashboard-card-empty">No forgotten favorites right now.</p>
   {% endif %}
