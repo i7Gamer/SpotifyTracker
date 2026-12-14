@@ -668,7 +668,8 @@ class Importer:  #< one export file -> plays + track metadata, via cache, URI lo
     def _extendedEntryTuple(self, item):
         ts = item["ts"]
         endTimestamp = timeToInt(ts)
-        timePlayed = item.get("ms_played", 0)
+        # A missing duration is malformed, not a zero-length skip that can replace a real play.
+        timePlayed = item["ms_played"]
         startTimestamp = endTimestamp - timePlayed // 1000
 
         # For offline plays ts is the SYNC time - whole sessions share one
