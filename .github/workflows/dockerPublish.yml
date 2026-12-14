@@ -172,6 +172,10 @@ jobs:
       env:
         DIGEST: ${{ steps.push.outputs.digest }}
       run: |
+        if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+          echo "::error::Buildx did not return a valid digest"
+          exit 1
+        fi
         mkdir -p /tmp/digests
         touch "/tmp/digests/${DIGEST#sha256:}"
 
@@ -192,12 +196,18 @@ jobs:
       TAG: ${{ inputs.tag }}
 
     steps:
+    - name: Check out the workflow's validator
+      uses: actions/checkout@v7
+      with:
+        # The optional build ref can be an old tag predating the validator.
+        ref: ${{ github.workflow_sha }}
+        persist-credentials: false
+
     - name: Collect the per-architecture digests
       uses: actions/download-artifact@v8
       with:
         path: /tmp/digests
         pattern: digest-*
-        merge-multiple: true
 
     - name: Log in to Docker Hub
       uses: docker/login-action@v4
@@ -205,25 +215,8 @@ jobs:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-    - name: Publish the multi-architecture tag
-      working-directory: /tmp/digests
-      run: |
-        DIGESTS=(*)
-        if [ ${#DIGESTS[@]} -eq 0 ]; then
-          echo "::error::no digests were handed over; nothing to publish"
-          exit 1
-        fi
-        echo "Merging ${#DIGESTS[@]} architectures into $IMAGE:$TAG"
-        docker buildx imagetools create -t "$IMAGE:$TAG" \
-          $(printf "$IMAGE@sha256:%s " "${DIGESTS[@]}")
+    - name: Set up Buildx
+      uses: docker/setup-buildx-action@v4
 
-    - name: Fail unless the published tag really carries both architectures
-      run: |
-        docker buildx imagetools inspect --raw "$IMAGE:$TAG" > manifest.json
-        cat manifest.json
-        for arch in amd64 arm64; do
-          jq -e --arg arch "$arch" \
-            '.manifests | map(.platform.architecture) | index($arch)' manifest.json > /dev/null \
-            || { echo "::error::$arch is missing from the published $IMAGE:$TAG"; exit 1; }
-        done
-        echo "Published $IMAGE:$TAG for amd64 and arm64."
+    - name: Validate and publish the multi-architecture tag
+      run: python3 tools/publish_release_index.py /tmp/digests "$IMAGE" "$TAG"
