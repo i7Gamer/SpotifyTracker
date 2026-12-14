@@ -81,7 +81,7 @@ Set `TZ` to **your** IANA zone or every play lands at the wrong local time. [`do
 
 - **Top Lists** — top songs, artists and albums, with tag and "full plays only" filters and a badge showing each entry's rank movement since the previous equal-length period.
 - **Listening History** — a `/history` page with instant AJAX filtering, plus a contribution-style streak calendar on the dashboard.
-- **Trend Insights** — dashboard cards for your current Obsession, a Rediscovery (or Fresh Find), and a Forgotten Favorite.
+- **Trend Insights** — dashboard cards for your current Obsession, a Rediscovery (or Fresh Find), and a Forgotten Favorite. Open that card’s mix to revisit up to 20 songs with at least two full plays and no full play in the last 180 days. Download the displayed mix as CSV, M3U or XSPF without writing to Spotify.
 - **Charts & Analytics** — interactive charts at hour/day/week/month/year granularity, a Top Genres breakdown, and a Listening Behavior card (shuffle, offline, Incognito, how plays ended, platforms) built from extended streaming history.
 - **Yearly Wrapped** — a per-year recap with category filters and top genres, shareable via links with custom expiration.
 - **Data Sharing & Comparison** — mutually accepted sharing, then a side-by-side Compare page with a taste-match score and shared genres; your dashboard also shows what those people are playing right now.

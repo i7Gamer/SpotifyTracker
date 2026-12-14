@@ -191,6 +191,10 @@
               {% endif %}
           </div>
           {% endif %}
+        {% elif section == 'forgotten_favorites' %}
+          <div class="track-meta small">
+            {{ track.fullPlays }} full plays · Last full play: <time datetime="{{ track.lastFullPlay }}">{{ track.lastFullPlay }}</time>
+          </div>
         {% elif section == 'top_songs' %}
           <!-- Top Songs stats: plays, time, and (detail hero only) skips -->
           {% if track.get('plays') or track.get('totalTimeListenedText') or cardSkipStats %}

@@ -15,6 +15,7 @@ from config import (
     TREND_FRESH_FIND_DAYS,
     TREND_FRESH_FIND_MIN_PLAYS,
     TREND_FORGOTTEN_GAP_DAYS,
+    TREND_FORGOTTEN_MIX_LIMIT,
     TREND_FORGOTTEN_MIN_HISTORICAL_PLAYS,
 )
 
@@ -189,10 +190,26 @@ class TrendQueries:
                 ),
             ).fetchone()
 
-        # 3. Forgotten Favorite - only counts full listens (is_skip=0 and at/over
-        # the admin's completion-complete percent, same boundary getCompletionStats
-        # uses), so a track that was merely started/skipped a lot never reads as a
-        # forgotten favorite - a favorite has to have been actually heard.
+        # 3. Reuse the mix ranking, but only fetch the winner for this card.
+        forgotten = self.getForgottenFavoritesRaw(username, now_ts, cardOnly=True)
+
+        return {
+            "obsession": dict(obsession_row) if obsession_row else None,
+            "rediscovery": dict(rediscovery_row) if rediscovery_row else None,
+            "freshFind": dict(fresh_find_row) if fresh_find_row else None,
+            "forgotten": forgotten[0] if forgotten else None,
+        }
+
+    def getForgottenFavoritesRaw(self, username: str, now_ts: float | None = None,
+                                 *, cardOnly: bool = False) -> list[dict]:
+        """The dashboard winner or one short mix, never a client-supplied limit.
+
+        Count full listens across merged releases. A recent skip or partial
+        play doesn't reset the gap. The canonical id settles exact ties, so
+        the card, preview and downloads agree even across the cutoff rank.
+        """
+        if now_ts is None:
+            now_ts = time.time()
         forgotten_gap_cutoff = now_ts - (TREND_FORGOTTEN_GAP_DAYS * SECONDS_PER_DAY)
         completion_ratio = self.getCompletionCompletePercent() / PERCENT_DIVISOR
         # One statement, run once at the play floor (the higher first pass it
@@ -210,18 +227,13 @@ class TrendQueries:
               AND ({FULL_PLAY_PREDICATE.format(plays="p", track="t")})
             GROUP BY COALESCE(t.canonical_id, t.id)   -- the expression; see the note above
             HAVING last_played_at <= ? AND total_plays >= ?
-            ORDER BY total_plays DESC, last_played_at DESC
-            LIMIT 1
+            ORDER BY total_plays DESC, last_played_at DESC, COALESCE(t.canonical_id, t.id)
+            LIMIT ?
             """
 
-        forgotten_row = conn.execute(
+        rows = self._conn().execute(
             forgottenQuery,
-            (username, completion_ratio, forgotten_gap_cutoff, TREND_FORGOTTEN_MIN_HISTORICAL_PLAYS),
-        ).fetchone()
-
-        return {
-            "obsession": dict(obsession_row) if obsession_row else None,
-            "rediscovery": dict(rediscovery_row) if rediscovery_row else None,
-            "freshFind": dict(fresh_find_row) if fresh_find_row else None,
-            "forgotten": dict(forgotten_row) if forgotten_row else None,
-        }
+            (username, completion_ratio, forgotten_gap_cutoff,
+             TREND_FORGOTTEN_MIN_HISTORICAL_PLAYS, 1 if cardOnly else TREND_FORGOTTEN_MIX_LIMIT),
+        )
+        return [dict(row) for row in rows]
