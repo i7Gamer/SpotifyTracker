@@ -157,8 +157,8 @@ def register(app, dashboard):
         # changes unless they touch the control - matches every other
         # value on this page defaulting to the pre-existing behavior.
         # Same whitelist as the standalone Top pages (VALID_SORT_BY),
-        # default "plays". sortBy only reorders the individual my/their
-        # lists (see _gatherCompareStats) - the Top Common lists and
+        # default "plays". sortBy reorders the individual my/their
+        # lists and can change song picks - the Top Common lists and
         # taste-match never read it (see _buildSharedItems).
         sortBy = dashboard._getSortByParam(default="plays")
 
@@ -223,20 +223,27 @@ def register(app, dashboard):
         # latter). Batched to one query per category rather than one per
         # displayed item.
         _markLinkExternally(their["topSongs"], db.getPlayedTrackIds([s["id"] for s in their["topSongs"]]))
-        _markLinkExternally(their["topArtists"], db.getPlayedArtistIds([a["id"] for a in their["topArtists"]]))
+        # A shared guest artist may be outside both displayed Top Artists lists.
+        # Reuse the viewer's artist batch; never expand the other person's pool.
+        artistIds = [a["id"] for a in their["topArtists"]]
+        artistIds.extend(a["id"] for s in their["topSongs"] if s["linkExternally"]
+                         for a in s.get("artists", []) if a.get("id"))
+        playedArtistIds = db.getPlayedArtistIds(list(dict.fromkeys(artistIds)))
+        _markLinkExternally(their["topArtists"], playedArtistIds)
         _markLinkExternally(their["topAlbums"], db.getPlayedAlbumIds([a["id"] for a in their["topAlbums"]]))
 
         # Shared by both branches below, so a full refresh and a sort change can
         # never disagree about what one of the six lists looks like.
         #< each item's own linkExternally decides internal vs. Spotify (see _markLinkExternally)
         listArgs = dict(my=my, their=their, username=username, compareWith=withUsername,
+                        friendPicks=dashboard._friendPicks(db, their["topSongs"], playedArtistIds),
                         emptyMessage="No plays in this period.",
                         #< the cards' "First Listened" is a MIN over the selected
                         #  range (see _track_card.html); only All Time - the one
                         #  interval _getDateRange leaves open - is a lifetime first
                         rangeScopedFirstListen=startDate is not None)
 
-        # A sortBy change swaps those six lists and updates counterpart links
+        # A sortBy change swaps the lists and picks, and updates counterpart links
         # to preserve the new sort when switching users. Its request
         # (?scope=sortable, see the Sort by control in compare.html) stops here
         # - the shared lists, similarities, genres, taste match and trend below

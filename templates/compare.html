@@ -141,32 +141,32 @@
     </select>
   </div>
 
-  {# Reorders only the individual my/their Top Songs/Artists/Albums lists -
+  {# Reorders the individual Top lists and may change song picks -
      see dashboard/compare_stats.py's _gatherCompareStats. The Top Common
      (shared) lists and the
      taste-match score are BOTH unaffected: Top Common ranks by a fixed
      shared-rank-weighted score (see _buildSharedItems/_sharedRankScore) and
      taste-match runs over a fixed plays-ranked pool - neither reads this
      control (which is why this one asks for ?scope=sortable and moves only the
-     six individual lists). Same options as the standalone Top pages, but "Name
+     six individual lists and their picks). Same options as the standalone Top pages, but "Name
      (A-Z)" here shows the top-`limit`-by-plays alphabetized for scanning
      (see _gatherCompareStats' displayList), not the paginated alphabetical
      browse of the whole history. #}
   <div class="filter-group">
     <label for="sortBy">Sort by:</label>
     {# The one control with its OWN request: ?scope=sortable narrows the
-       response to the six lists it can move (see _compare_sortable_lists.html),
+       response to the six lists and picks (see _compare_sortable_lists.html),
        so the shared lists, genres, taste match and trend are not recomputed to
        render identically. hx-include is required, not decorative - htmx does
        NOT serialize the enclosing form for a GET fired by a control inside it,
        so without it this would ask for a sort of the DEFAULT view.
        hx-swap/hx-replace-url are inherited from the form; the indicator is
-       not, on purpose - a sort change dims only the lists it replaces. The
+       not, on purpose - a sort change dims only the lists and picks it replaces. The
        route answers with an HX-Replace-Url so ?scope= never reaches the
        address bar.
 
        hx-sync is NOT left to inherit "#compareFilters:replace": a sort
-       request's response carries only the six sortable lists, never the
+       request's response carries sortable lists and picks, never the
        whole page, so it must not be able to abort a full refresh in flight
        (the first-load placeholder below, or a filter change) - that
        refresh's other regions would then be stuck on "Loading..." forever.
@@ -237,6 +237,8 @@
 <section class="track-summary-grid-3 compare-similarities htmx-fade-target" id="compareSimilarities">
   <p class="loading">Loading…</p>
 </section>
+
+<div id="compareFriendPicks" class="htmx-fade-target compare-sortable-list" hx-history="false"></div>
 
 <section class="card" style="margin: 1.5rem 0;">
   {# Outside #compareGenres so the swap doesn't re-render it. #}

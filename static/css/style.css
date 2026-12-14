@@ -2091,6 +2091,40 @@ progress::-moz-progress-bar {
   }
 }
 
+.compare-picks {
+  overflow-wrap: anywhere;
+}
+
+.compare-picks h2 {
+  margin: 0 0 6px;
+  font-family: var(--font-headings);
+}
+
+.compare-picks p {
+  margin: 0 0 14px;
+}
+
+.compare-picks ul {
+  padding: 0;
+  list-style: none;
+}
+
+.compare-picks li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px;
+}
+
+.compare-picks a {
+  font-weight: 700;
+}
+
+.compare-picks a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
 /* Versus block on the Top Common Songs/Artists/Albums cards. .mine mirrors
    the trend chart's first series color (the theme accent), .theirs its
    second (CHART_PALETTE[1] in charts.js). */

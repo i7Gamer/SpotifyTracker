@@ -5,7 +5,10 @@ from __future__ import annotations
 
 from Database.utils import msToString
 from services.taste_match import _rankById, _sharedRankScore
-from config import COMPARE_OVERLAP_POOL_SIZE, COMPARE_SHARED_POOL_SIZE, COMPARE_TOP_LIST_SIZE, WEEKDAY_NAMES
+from config import (
+    COMPARE_FRIEND_PICK_LIMIT, COMPARE_OVERLAP_POOL_SIZE, COMPARE_SHARED_POOL_SIZE,
+    COMPARE_TOP_LIST_SIZE, WEEKDAY_NAMES,
+)
 
 
 class CompareStatsMixin:
@@ -136,6 +139,38 @@ class CompareStatsMixin:
             "peakHourText": f"{hourTotals.index(max(hourTotals)):02d}:00" if any(hourTotals) else "—",
             "peakDayText": WEEKDAY_NAMES[dayTotals.index(max(dayTotals))] if any(dayTotals) else "—",
         }
+
+    def _friendPicks(self, db, songs: list[dict], playedArtistIds: set[str]) -> list[dict]:
+        """Viewer-only suggestions from the other person's displayed Top Songs.
+
+        linkExternally is set from the viewer's all-time canonical play lookup.
+        Match credited artists by ID, not name or rank. Until editions are
+        merged, a shared non-empty ISRC also identifies the same recording.
+        """
+        # The formatter's synth_ IDs and the importer's artist_ IDs are
+        # generated from a name, so neither proves a shared artist.
+        sharedIds = {aid for aid in playedArtistIds if aid and not aid.startswith(("synth_", "artist_"))}
+        candidates = [
+            song for song in songs
+            if song.get("linkExternally") and song.get("plays", 0) > 0 and song.get("name")
+            and any(artist.get("id") in sharedIds for artist in song.get("artists", []))
+        ]
+        if not candidates:
+            return []
+        unheard = db.getUnheardRecordingKeys([song["id"] for song in candidates])
+        seen = set()
+        picks = []
+        # A sort can change membership, but not the order of the same pool:
+        # most played, then listening time, name and ID as on the Top lists.
+        for song in self._resortByMetric(candidates, "plays"):
+            key = unheard.get(song["id"])
+            if key is None or key in seen:
+                continue
+            seen.add(key)
+            picks.append(song)
+            if len(picks) == COMPARE_FRIEND_PICK_LIMIT:
+                break
+        return picks
 
     def _buildSharedItems(self, myPool, theirPool, embedFn, limit) -> list[dict]:
         """Shared entries of one category, ranked by the SUM of both users'

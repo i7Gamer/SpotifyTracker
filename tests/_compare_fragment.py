@@ -25,6 +25,7 @@ HX_HEADERS = {"HX-Request": "true"}
 # regions whose value is HTML - the three derived ones are read separately
 # below, because the fragment states them as markup rather than as values.
 FRAGMENT_REGIONS = {
+    "friendPicksHtml": "compareFriendPicks",
     "statsTableHtml": "compareStatsTable",
     "similaritiesHtml": "compareSimilarities",
     "genresHtml": "compareGenres",
