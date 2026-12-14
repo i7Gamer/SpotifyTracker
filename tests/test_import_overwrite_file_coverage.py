@@ -205,6 +205,49 @@ class TestOverwriteFileCoverage(DatabaseTestCase, AppTestCase):
         self.assertEqual(set(self._trackedRows(db)), {"lone-listen", "oct-music"})
         self.assertEqual(self._trackedRows(db)["lone-listen"], original)
 
+    def test_missing_or_null_extended_duration_aborts_the_whole_overwrite(self):
+        start = _ts(2)
+        missing = _entry("repeat", start)
+        del missing["ms_played"]
+        for bad in (missing, _entry("repeat", start, ms_played=None)):
+            with self.subTest(missing="ms_played" not in bad):
+                db = self._makeDb({"repeat": self._repeatTrack()}, [])
+                self._seedLive(db, start, 60_000)
+                db.repo.markFileImported(db.user, "prior")
+                db.repo.commit()
+                before = [tuple(row) for row in self._rows(db)]
+                # The good rows alone span the live play. Silently omitting
+                # the bad row would still delete it, even without a fake skip.
+                mixed = [_entry("first", start - 120), bad, _entry("last", start + 120)]
+                with patch.object(db.repo, "deletePlaysInRange", wraps=db.repo.deletePlaysInRange) as delete:
+                    outcomes = self._run(db, [_entry("other-file", _ts(1))], mixed)
+
+                self.assertEqual(outcomes, ["failed", "failed"])
+                self.assertIn("could not be read", db.readProgress()["message"])
+                delete.assert_not_called()
+                self.assertEqual([tuple(row) for row in self._rows(db)], before)
+                hashes = db.repo._conn().execute("SELECT username, file_hash FROM imported_files")
+                self.assertEqual([tuple(row) for row in hashes], [(db.user, "prior")])
+
+    def test_extended_append_reports_bad_durations_and_keeps_explicit_zero(self):
+        db = self._makeDb({}, [])
+        missing = _entry("missing", _ts(2))
+        del missing["ms_played"]
+        rows = [missing, _entry("null", _ts(3), ms_played=None),
+                _entry("zero", _ts(4), 0), _entry("full", _ts(5))]
+
+        self.assertEqual(self._run(db, rows, overwrite=False), ["imported"])
+        self.assertIn("2 unreadable", db.readProgress()["message"])
+        self.assertEqual([(r["track_id"], r["time_played"], r["is_skip"]) for r in self._rows(db)],
+                         [("zero", 0, 1), ("full", 60_000, 0)])
+        self.assertEqual(self._run(db, rows, overwrite=False), ["skipped"])
+
+    def test_extended_overwrite_accepts_an_explicit_zero_as_a_skip(self):
+        db = self._makeDb({}, [])
+        self.assertEqual(self._run(db, [_entry("zero", _ts(2), 0)]), ["imported"])
+        row, = self._rows(db)
+        self.assertEqual((row["played_at"], row["time_played"], row["is_skip"]), (_ts(2), 0, 1))
+
     def test_matching_play_outside_the_range_aborts_and_rolls_back_replacements(self):
         feb, oct_ = _ts(2), _ts(10)
         db = self._makeDb({}, [
