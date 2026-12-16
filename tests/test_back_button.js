@@ -57,8 +57,12 @@ run('history referrer with search + pagination keeps its label', () => {
     backTo('← Back to History'));
 });
 
-run('wrapped referrer', () => {
-  assert.deepStrictEqual(resolveBackTarget(`${ORIGIN}/wrapped`, CURRENT_PAGE, CAN_GO_BACK), backTo('← Back to Wrapped'));
+run('canonical and legacy year-in-review referrers retain the year', () => {
+  for (const path of ['/year-in-review', '/wrapped']) {
+    assert.deepStrictEqual(
+      resolveBackTarget(`${ORIGIN}${path}?year=2026`, CURRENT_PAGE, CAN_GO_BACK),
+      backTo('← Back to Year in Review'));
+  }
 });
 
 run('compare referrer', () => {

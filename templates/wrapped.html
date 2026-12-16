@@ -2,7 +2,7 @@
     SPDX-License-Identifier: AGPL-3.0-or-later -#}
 
 {% extends "layout_public.html" if publicView else "layout.html" %}
-{% block title %}{{ year }} Wrapped - {{ super() }}{% endblock %}
+{% block title %}{{ year }} Year in Review - {{ super() }}{% endblock %}
 {% block content %}
 {# The Wrapped recap - the owner's own /wrapped, and the public /shared/<token>
    twin, which renders the same template through layout_public.html.

@@ -76,7 +76,7 @@ class TestWrappedPlaylistExport(AppTestCase):
         #  only the exact header catches that (R5, 2026-09-06 review)
         self.assertEqual(resp.headers["Content-Type"], "text/csv; charset=utf-8")
         self.assertIn("Wrapped Song One", resp.get_data(as_text=True))
-        self.assertEqual(resp.headers["Content-Disposition"], 'attachment; filename="wrapped_top100_2026.csv"')
+        self.assertEqual(resp.headers["Content-Disposition"], 'attachment; filename="year_in_review_top100_2026.csv"')
 
     def test_exports_as_m3u(self):
         dash = self._makeApp()
@@ -99,7 +99,7 @@ class TestWrappedPlaylistExport(AppTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertIn("application/xspf+xml", resp.mimetype)
         self.assertEqual(resp.headers["Content-Type"], "application/xspf+xml; charset=utf-8")
-        self.assertIn("Wrapped 2026 Top 100", resp.get_data(as_text=True))
+        self.assertIn("2026 Year in Review: Top 100", resp.get_data(as_text=True))
 
     def test_requests_up_to_100_songs_regardless_of_wrapped_page_limit(self):
         """The export hardcodes limit=WRAPPED_TOP_SONGS_EXPORT_LIMIT (100),

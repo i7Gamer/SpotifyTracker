@@ -282,7 +282,7 @@ class TestOutOfBandRegions(WrappedHtmxTestCase):
         body = self._fragment("?year=2024")
 
         hero = body[body.index('id="wrappedHero"'):]
-        self.assertIn("2024 Wrapped", hero[:hero.index("</section>")])
+        self.assertIn("2024 Year in Review", hero[:hero.index("</section>")])
 
     def test_the_year_badges_come_back_with_the_new_one_active(self):
         """The old handler moved the `active` class by hand; the server knows

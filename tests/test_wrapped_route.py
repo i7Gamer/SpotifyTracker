@@ -91,14 +91,30 @@ class _WrappedRouteTestBase(AppTestCase):
         db.repo.getCachedWrapped.return_value = cachedRow if cachedRow is not None else wrappedCachedRow()
         return db
 
-    def _getWrapped(self, dash, db, query="", headers=None):
+    def _getWrapped(self, dash, db, query="", headers=None, path="/wrapped"):
         client = dash.app.test_client()
         with patch.object(dash, 'is_user_logged_in', return_value=True), \
              patch.object(dash, 'get_username_for_email', return_value='alice'), \
              patch.object(dash, 'get_user_db', return_value=db):
             with client.session_transaction() as sess:
                 sess['email'] = 'alice@example.com'
-            return client.get(f"/wrapped{query}", headers=headers or {})
+            return client.get(f"{path}{query}", headers=headers or {})
+
+
+class TestYearInReviewAliases(_WrappedRouteTestBase):
+    def test_canonical_and_legacy_urls_render_the_same_year_and_htmx_fragment(self):
+        dash = self._makeApp()
+        db = self._makeDb(earliestPlayedAt=_ts(2023))
+        for path in ("/year-in-review", "/wrapped"):
+            with self.subTest(path=path):
+                page = self._getWrapped(dash, db, "?year=2024", path=path)
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(b"2024 Year in Review", page.data)
+                self.assertIn(b"/year-in-review?year=2024", page.data)
+                fragment = self._getWrapped(dash, db, "?year=2024", {"HX-Request": "true"}, path)
+                self.assertEqual(fragment.status_code, 200)
+                self.assertIn(b"2024 Year in Review", fragment.data)
+                self.assertNotIn(b"<html", fragment.data.lower())
 
 
 class TestWrappedSwapCardsStayAuthenticated(_WrappedRouteTestBase):
@@ -151,7 +167,7 @@ class TestWrappedYearSelection(_WrappedRouteTestBase):
         resp = self._getWrapped(dash, db)
 
         body = resp.data.decode()
-        positions = [body.index(f"/wrapped?year={y}") for y in (2026, 2025, 2024, 2023)]
+        positions = [body.index(f"/year-in-review?year={y}") for y in (2026, 2025, 2024, 2023)]
         self.assertEqual(positions, sorted(positions))   #< appear in that (descending) order
 
     def test_explicit_valid_year_is_used(self):
@@ -187,8 +203,8 @@ class TestWrappedYearSelection(_WrappedRouteTestBase):
         resp = self._getWrapped(dash, db)
 
         self.assertEqual(resp.status_code, 200)
-        self.assertIn(b"/wrapped?year=2026", resp.data)
-        self.assertNotIn(b"/wrapped?year=2025", resp.data)
+        self.assertIn(b"/year-in-review?year=2026", resp.data)
+        self.assertNotIn(b"/year-in-review?year=2025", resp.data)
 
 
 class TestWrappedSuccessErrorMessagesAreEscaped(_WrappedRouteTestBase):

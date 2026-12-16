@@ -17,7 +17,7 @@
        this template's context is ALSO the cover-image base for the card
        includes (_track_card.html falls back to '/img/' + username), which is
        why it isn't simply reassigned. #}
-    <h1>{{ (ownerLabel + "'s") if publicView else "Your" }} {{ year }} Wrapped</h1>
+    <h1>{{ (ownerLabel + "'s") if publicView else "Your" }} {{ year }} Year in Review</h1>
     <p>A look back at what {{ ownerLabel if publicView else "you" }} listened to in {{ year }}.</p>
   </div>
 </section>
