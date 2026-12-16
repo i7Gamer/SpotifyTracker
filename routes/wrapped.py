@@ -161,6 +161,7 @@ def register(app, dashboard):
             allYearsLinks=sharePanelArgs["allYearsLinks"],
             otherYearLinks=sharePanelArgs["otherYearLinks"],
         ))
+    app.add_url_rule("/year-in-review", "wrappedPage", wrappedPage, methods=["GET"])
     app.add_url_rule("/wrapped", "wrappedPage", wrappedPage, methods=["GET"])
 
     def createWrappedShareLink(year):
@@ -243,6 +244,7 @@ def register(app, dashboard):
                                    **dashboard.shareLinkPanelArgs(username, displayYear))
             return jsonify(html=html)
         return redirect(url_for("wrappedPage", year=displayYear, success="Share link created.", openShareModal=1))
+    app.add_url_rule("/year-in-review/share-links/<int:year>", "createWrappedShareLink", createWrappedShareLink, methods=["POST"])
     app.add_url_rule("/wrapped/share-links/<int:year>", "createWrappedShareLink", createWrappedShareLink, methods=["POST"])
 
     def _sharedImageBase(token):

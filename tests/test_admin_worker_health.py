@@ -204,7 +204,7 @@ class TestAdminWorkerHealthRoute(unittest.TestCase):
             self.assertIn("Last.fm Album Bio Workers", body)
             self.assertIn("Last.fm Artist Bio Workers", body)
             self.assertIn("Auto-Importer Watchdogs", body)
-            self.assertIn("Wrapped Calculation Workers", body)
+            self.assertIn("Year in Review Calculation Workers", body)
             self.assertIn("Database Backup Service", body)
             self.assertIn('<span class="badge badge-success">HEALTHY: 1</span>', body)
 
@@ -309,7 +309,7 @@ class TestAdminWorkerHealthRoute(unittest.TestCase):
             # card's heading is the tight end of its block - "Database Backup
             # Service" used to sit right below it and now lives in that next
             # card, which would silently widen this slice past what it checks.
-            wrappedBlockStart = body.index("Wrapped Calculation Workers")
+            wrappedBlockStart = body.index("Year in Review Calculation Workers")
             wrappedBlockEnd = body.index("Instance Services")
             self.assertNotIn("FAILING", body[wrappedBlockStart:wrappedBlockEnd])
 

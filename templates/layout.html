@@ -136,7 +136,7 @@
             {% if lastfm_genre_enabled %}
             <a class="{{ 'active' if section == 'genres' }}" {% if section == 'genres' %}aria-current="page"{% endif %} href="{{ url_for('genresPage') }}">Genres</a>
             {% endif %}
-            <a class="{{ 'active' if section == 'wrapped' }}" {% if section == 'wrapped' %}aria-current="page"{% endif %} href="{{ url_for('wrappedPage') }}">Wrapped</a>
+            <a class="{{ 'active' if section == 'wrapped' }}" {% if section == 'wrapped' %}aria-current="page"{% endif %} href="{{ url_for('wrappedPage') }}">Year in Review</a>
           </div>
         </div>
         {% if hasAcceptedShares %}
