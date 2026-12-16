@@ -411,6 +411,15 @@ CREATE INDEX IF NOT EXISTS idx_plays_user_track ON plays(username, track_id);
 -- one user's data. Also note is_skip cannot appear in a SCHEMA index at all;
 -- see the note above the plays table.
 
+-- Account-local intake fence. The epoch survives reconnect and restart, so
+-- a callback from an earlier Spotify connection cannot publish into a new one.
+CREATE TABLE IF NOT EXISTS spotify_collection_control (
+    username TEXT PRIMARY KEY REFERENCES users(username),
+    epoch INTEGER NOT NULL,
+    disconnected INTEGER NOT NULL,
+    cutoff REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS import_progress (
     username    TEXT PRIMARY KEY REFERENCES users(username),
     status      TEXT NOT NULL DEFAULT 'idle',

@@ -40,6 +40,7 @@ class _EmailJob(NamedTuple):
     context: dict[str, Any]
     attempt: int = 1
     notBefore: float = 0.0
+    collectionEpoch: int | None = None
 
 
 class EmailWorker:
@@ -89,9 +90,10 @@ class EmailWorker:
             "smtp_configured": smtp_configured,
         }
 
-    def enqueue(self, username: str, event_type: str, context: dict[str, Any] | None = None) -> None:
+    def enqueue(self, username: str, event_type: str, context: dict[str, Any] | None = None,
+                *, collectionEpoch: int | None = None) -> None:
         """Enqueue an email notification job."""
-        self._queue.put(_EmailJob(username, event_type, context or {}))
+        self._queue.put(_EmailJob(username, event_type, context or {}, collectionEpoch=collectionEpoch))
 
     def process_one(self) -> bool:
         """Process a single job from the queue if present. Returns True if a
@@ -104,14 +106,20 @@ class EmailWorker:
         except queue.Empty:
             return False
 
-        if job.notBefore > time.monotonic():
-            self._queue.put(job)
-            self._queue.task_done()
-            return False
-
         try:
             from Database.repository import Repository
-            repo = self._repo if self._repo is not None else Repository()
+            repo = self._repo
+            if job.collectionEpoch is not None:
+                repo = repo if repo is not None else Repository()
+                epoch, disconnected, _ = repo.getSpotifyCollectionState(job.username)
+                if disconnected or epoch != job.collectionEpoch:
+                    return True
+            if job.notBefore > time.monotonic():
+                self._queue.put(job)
+                return False
+            # This check admits the attempt; no account lock spans SMTP.
+            # The next retry must pass the epoch check again.
+            repo = repo if repo is not None else Repository()
             outcome = deliver_email_notification(repo, job.username, job.eventType, job.context)
             if outcome == EMAIL_FAILED:
                 self._retryOrDrop(job)
@@ -225,6 +233,10 @@ class EmailWorker:
 EMAIL_WORKER = EmailWorker()
 
 
-def queue_email_notification(username: str, event_type: str, context: dict[str, Any] | None = None) -> None:
+def queue_email_notification(username: str, event_type: str, context: dict[str, Any] | None = None,
+                             *, collectionEpoch: int | None = None) -> None:
     """Helper function to enqueue an email notification into the background worker."""
-    EMAIL_WORKER.enqueue(username, event_type, context)
+    if collectionEpoch is None:
+        EMAIL_WORKER.enqueue(username, event_type, context)
+    else:
+        EMAIL_WORKER.enqueue(username, event_type, context, collectionEpoch=collectionEpoch)

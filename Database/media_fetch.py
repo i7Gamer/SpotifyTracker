@@ -9,6 +9,7 @@ from __future__ import annotations
 # unresolvable for tooling and for typing.get_type_hints(). All leaf modules
 # (stdlib, or Database/lastfm.py, which imports nothing of ours), so a real
 # import costs nothing and cannot cycle.
+from contextvars import ContextVar
 from pathlib import Path
 from Database.lastfm import (LastfmClient, LASTFM_REFRESH_ACQUIRE_TIMEOUT_SECONDS,
                              LASTFM_LAZY_FETCH_ACQUIRE_TIMEOUT_SECONDS)
@@ -103,6 +104,7 @@ def _isTransientFetchError(exc: Exception) -> bool:
 
 class MediaFetchMixin:
     """Album/artist image + Last.fm biography fetching and on-demand refresh, mixed into Database."""
+    _collectionImageEpoch: ContextVar[int | None] = ContextVar("collectionImageEpoch", default=None)
 
     @staticmethod
     def _readCappedBody(response) -> bytes:
@@ -140,7 +142,12 @@ class MediaFetchMixin:
         patch on the module function would no longer intercept these."""
         return self._mediaHttpSession.get(url, **kwargs)
 
-    def _downloadImageTask(self, path: Path, url: str, imgId: str, kind: str):
+    def _downloadImageTask(self, path: Path, url: str, imgId: str, kind: str, *, epoch=None):
+        from contextlib import nullcontext
+        publication = self._spotify_collection_lock if epoch is not None else nullcontext()
+        if epoch is not None and not self._spotifyEpochCurrent(epoch):
+            self.repo.releaseImageClaim(imgId, kind)
+            return
         #< flipped the moment the image itself is proven good; from there on a
         #  failure is this host's, not the image's - see the storage note below
         imageIsGood = False
@@ -180,49 +187,55 @@ class MediaFetchMixin:
             # harm releaseImageClaim exists to stop, arriving through the one
             # door _isTransientFetchError cannot see.
             imageIsGood = True
-            path.mkdir(parents=True, exist_ok=True)
-            # Staged and renamed, not written in place: a save that dies partway
-            # (full disk, power loss) would otherwise leave a truncated JPEG at
-            # the final path - and lazyFetchArtistImage returns True on
-            # imagePath.exists() BEFORE it consults the download status, so that
-            # broken file would be served forever and never re-fetched. Same
-            # .partial + os.replace shape the database backup uses.
-            finalPath = path / f"{imgId}{STORED_IMAGE_EXTENSION}"
-            partialPath = finalPath.with_suffix(".partial")
-            try:
-                img.save(partialPath, format="JPEG")
-                _dbmod.os.replace(partialPath, finalPath)
-            except Exception:
-                # Swallowed on purpose: this runs inside an `except`, where a
-                # raised exception REPLACES the one being handled. On Windows
-                # the moment a file has just been written is exactly when a
-                # scanner may still hold it, and the log line below is the only
-                # record this download leaves - it has to name the disk that
-                # refused the save, not the handle that refused the delete.
-                # (Database/backup.py::_discardPartial, same shape.)
+            with publication:
+                if epoch is not None and not self._spotifyEpochCurrent(epoch):
+                    self.repo.releaseImageClaim(imgId, kind)
+                    return
+                path.mkdir(parents=True, exist_ok=True)
+                # Staged and renamed, not written in place: a save that dies partway
+                # (full disk, power loss) would otherwise leave a truncated JPEG at
+                # the final path - and lazyFetchArtistImage returns True on
+                # imagePath.exists() BEFORE it consults the download status, so that
+                # broken file would be served forever and never re-fetched. Same
+                # .partial + os.replace shape the database backup uses.
+                finalPath = path / f"{imgId}{STORED_IMAGE_EXTENSION}"
+                partialPath = finalPath.with_suffix(".partial")
                 try:
-                    partialPath.unlink(missing_ok=True)
-                except OSError as cleanupError:
-                    _dbmod.logger.warning("Could not remove the incomplete image %s: %s",
-                                          partialPath, _dbmod.parseError(cleanupError))
-                raise
-            self.repo.markImageStatus(imgId, kind, _dbmod.IMAGE_STATUS_OK)
+                    img.save(partialPath, format="JPEG")
+                    _dbmod.os.replace(partialPath, finalPath)
+                except Exception:
+                    # Swallowed on purpose: this runs inside an `except`, where a
+                    # raised exception REPLACES the one being handled. On Windows
+                    # the moment a file has just been written is exactly when a
+                    # scanner may still hold it, and the log line below is the only
+                    # record this download leaves - it has to name the disk that
+                    # refused the save, not the handle that refused the delete.
+                    # (Database/backup.py::_discardPartial, same shape.)
+                    try:
+                        partialPath.unlink(missing_ok=True)
+                    except OSError as cleanupError:
+                        _dbmod.logger.warning("Could not remove the incomplete image %s: %s",
+                                              partialPath, _dbmod.parseError(cleanupError))
+                    raise
+                self.repo.markImageStatus(imgId, kind, _dbmod.IMAGE_STATUS_OK)
         except Exception as e:
-            if imageIsGood or _isTransientFetchError(e):
-                #< see releaseImageClaim: 'failed' is a verdict about the IMAGE,
-                #  and lazyFetchArtistImage refuses one for good. Two failures
-                #  are not entitled to it - a network-layer one never saw the
-                #  image, and a storage one (imageIsGood) saw a perfectly fine
-                #  one and could not put it down. An artist whose lookup
-                #  succeeded and whose download then hit a blip, or whose JPEG
-                #  landed on a full disk, would otherwise lose their picture
-                #  permanently. Track covers re-claim a 'failed' row anyway
-                #  (tryClaimImageDownload allows it, and the listener re-saves on
-                #  the next play), so for them this only avoids recording a
-                #  verdict nobody reached.
-                self.repo.releaseImageClaim(imgId, kind)
-            else:
-                self.repo.markImageStatus(imgId, kind, _dbmod.IMAGE_STATUS_FAILED)
+            with publication:
+                if (epoch is not None and not self._spotifyEpochCurrent(epoch)
+                        or imageIsGood or _isTransientFetchError(e)):
+                    #< see releaseImageClaim: 'failed' is a verdict about the IMAGE,
+                    #  and lazyFetchArtistImage refuses one for good. Two failures
+                    #  are not entitled to it - a network-layer one never saw the
+                    #  image, and a storage one (imageIsGood) saw a perfectly fine
+                    #  one and could not put it down. An artist whose lookup
+                    #  succeeded and whose download then hit a blip, or whose JPEG
+                    #  landed on a full disk, would otherwise lose their picture
+                    #  permanently. Track covers re-claim a 'failed' row anyway
+                    #  (tryClaimImageDownload allows it, and the listener re-saves on
+                    #  the next play), so for them this only avoids recording a
+                    #  verdict nobody reached.
+                    self.repo.releaseImageClaim(imgId, kind)
+                else:
+                    self.repo.markImageStatus(imgId, kind, _dbmod.IMAGE_STATUS_FAILED)
             if isinstance(e, _dbmod.requests.exceptions.RequestException):
                 _dbmod.logger.error("Error fetching image from %s (id=%s): %s", url, imgId, _dbmod.parseError(e))
             else:
@@ -235,9 +248,22 @@ class MediaFetchMixin:
         # downloaded or another thread/user already claimed it - shared across the
         # whole process (and would even be safe across separate processes, unlike
         # the old per-instance in-memory id sets).
-        if not self.repo.tryClaimImageDownload(imgId, kind):
-            return
-        self._imageDownloadExecutor.submit(self._downloadImageTask, path, url, imgId, kind)
+        from contextlib import nullcontext
+        epoch = self._collectionImageEpoch.get()
+        publication = self._spotify_collection_lock if epoch is not None else nullcontext()
+        with publication:
+            if epoch is not None and not self._spotifyEpochCurrent(epoch):
+                return
+            if not self.repo.tryClaimImageDownload(imgId, kind):
+                return
+            try:
+                if epoch is None:
+                    self._imageDownloadExecutor.submit(self._downloadImageTask, path, url, imgId, kind)
+                else:
+                    self._imageDownloadExecutor.submit(self._downloadImageTask, path, url, imgId, kind, epoch=epoch)
+            except Exception:
+                self.repo.releaseImageClaim(imgId, kind)
+                raise
 
     def saveTrackImg(self, url: str, imgId: str):
         self._saveImg(self.imgDir_tracks, url, imgId, kind=_dbmod.IMAGE_KIND_TRACK)
@@ -248,7 +274,7 @@ class MediaFetchMixin:
     #  i.e. per-user, from the first write
     _webApiTokenCache = None
 
-    def _cachedWebApiAccessToken(self, creds):
+    def _cachedWebApiAccessToken(self, creds, *, epoch=None):
         """An access token for this user's Web API credentials, minted at most
         once per WEB_API_TOKEN_CACHE_SECONDS.
 
@@ -269,6 +295,10 @@ class MediaFetchMixin:
         the winner's and both are valid - and an eviction racing a mint at
         worst discards a still-valid token and forces one extra POST - so the
         whole cache is left unlocked on purpose."""
+        if epoch is None:
+            epoch = self.repo.getSpotifyCollectionState(self.user)[0]
+        if not self._spotifyEpochCurrent(epoch):
+            return None
         cached = self._webApiTokenCache
         if cached is not None:
             token, mintedFrom, expiresAt = cached
@@ -279,12 +309,15 @@ class MediaFetchMixin:
             creds["client_id"], creds["client_secret"], creds["refresh_token"],
             logUser=self.user)
         if isinstance(token, str) and token:
-            self._webApiTokenCache = (token, creds["refresh_token"],
-                                      _dbmod.time.monotonic() + WEB_API_TOKEN_CACHE_SECONDS)
-            return token
+            with self._spotify_collection_lock:
+                if not self._spotifyEpochCurrent(epoch):
+                    return None
+                self._webApiTokenCache = (token, creds["refresh_token"],
+                                          _dbmod.time.monotonic() + WEB_API_TOKEN_CACHE_SECONDS)
+                return token
         return None
 
-    def _fetchArtistImageUrl(self, artistId: str) -> str | None:
+    def _fetchArtistImageUrl(self, artistId: str, *, epoch=None) -> str | None:
         """Looks up a real Spotify CDN image URL for an artist, mirroring the
         dual-path fetch _metadataBackfillLoop already uses for albums: the
         authenticated Web API first (if this user has API credentials configured),
@@ -297,13 +330,17 @@ class MediaFetchMixin:
         og:image meta tag - that stopped working once Spotify moved artist pages
         to a client-rendered SPA shell with no server-rendered metadata, for every
         artist, not just obscure ones."""
+        if epoch is None:
+            epoch = self.repo.getSpotifyCollectionState(self.user)[0]
+        if not self._spotifyEpochCurrent(epoch):
+            return None
         creds = self.getUserSpotifyCredentials()
         #< all three, like the listener's own gate (spotifyListener.py): the
         #  refresh call reads client_secret unconditionally, so a two-of-three
         #  row raised KeyError here instead of falling back
         if creds and creds.get("client_id") and creds.get("client_secret") and creds.get("refresh_token"):
-            access_token = self._cachedWebApiAccessToken(creds)
-            if access_token:
+            access_token = self._cachedWebApiAccessToken(creds, epoch=epoch)
+            if access_token and self._spotifyEpochCurrent(epoch):
                 try:
                     artistUrl = f"https://api.spotify.com/v1/artists/{artistId}"
                     resp = self._mediaGet(artistUrl,
@@ -320,9 +357,12 @@ class MediaFetchMixin:
                         _dbmod.logger.warning(
                             "Web API rejected the cached access token (401) for artist %s (user %s) - "
                             "evicting the token cache and retrying once.", artistId, self.user)
-                        self._webApiTokenCache = None
-                        access_token = self._cachedWebApiAccessToken(creds)
-                        if access_token:
+                        with self._spotify_collection_lock:
+                            if not self._spotifyEpochCurrent(epoch):
+                                return None
+                            self._webApiTokenCache = None
+                        access_token = self._cachedWebApiAccessToken(creds, epoch=epoch)
+                        if access_token and self._spotifyEpochCurrent(epoch):
                             resp = self._mediaGet(artistUrl,
                                                   headers={"Authorization": f"Bearer {access_token}"},
                                                   timeout=MEDIA_FETCH_HTTP_TIMEOUT_SECONDS)
@@ -335,6 +375,8 @@ class MediaFetchMixin:
             else:
                 _dbmod.logger.warning("Failed to refresh access token, falling back to the cookie client for artist image %s.", artistId)
 
+        if not self._spotifyEpochCurrent(epoch):
+            return None
         import Database.Spotify
         # No cookiesFile on purpose: artist() is a public lookup through
         # spotapi's pooled client and never touches the login. Constructing
@@ -346,9 +388,14 @@ class MediaFetchMixin:
         images = (sp.artist(artistId) or {}).get("images") or []
         return images[0]["url"] if images else None
 
-    def _lazyFetchArtistImageTask(self, artistId: str, imagePath: Path) -> bool:
+    def _lazyFetchArtistImageTask(self, artistId: str, imagePath: Path, *, epoch=None) -> bool:
+        if epoch is None:
+            epoch = self.repo.getSpotifyCollectionState(self.user)[0]
+        if not self._spotifyEpochCurrent(epoch):
+            self.repo.releaseImageClaim(artistId, _dbmod.IMAGE_KIND_ARTIST)
+            return False
         try:
-            imageUrl = self._fetchArtistImageUrl(artistId)
+            imageUrl = self._fetchArtistImageUrl(artistId, epoch=epoch)
         except Exception as e:
             _dbmod.logger.error("Failed to lazy load artist image for %s: %s", artistId, _dbmod.parseError(e))
             #< NOT 'failed'. That status means "asked, and this artist has no
@@ -365,7 +412,11 @@ class MediaFetchMixin:
 
         if not imageUrl:
             #< a real answer: the lookup came back and carried no images
-            self.repo.markImageStatus(artistId, _dbmod.IMAGE_KIND_ARTIST, _dbmod.IMAGE_STATUS_FAILED)
+            with self._spotify_collection_lock:
+                if not self._spotifyEpochCurrent(epoch):
+                    self.repo.releaseImageClaim(artistId, _dbmod.IMAGE_KIND_ARTIST)
+                    return False
+                self.repo.markImageStatus(artistId, _dbmod.IMAGE_KIND_ARTIST, _dbmod.IMAGE_STATUS_FAILED)
             return False
 
         # Reuses the same download/normalize-to-JPEG/markImageStatus pipeline
@@ -373,7 +424,7 @@ class MediaFetchMixin:
         # itself already runs on _imageDownloadExecutor (dispatched non-blocking
         # by lazyFetchArtistImage below) - submitting again would just queue a
         # redundant future.
-        self._downloadImageTask(imagePath.parent, imageUrl, artistId, _dbmod.IMAGE_KIND_ARTIST)
+        self._downloadImageTask(imagePath.parent, imageUrl, artistId, _dbmod.IMAGE_KIND_ARTIST, epoch=epoch)
         return imagePath.exists()
 
     def lazyFetchArtistImage(self, artistId: str, imagePath: Path):
@@ -404,8 +455,10 @@ class MediaFetchMixin:
         if status == _dbmod.IMAGE_STATUS_FAILED:
             return False
 
-        if self.repo.tryClaimImageDownload(artistId, _dbmod.IMAGE_KIND_ARTIST):
-            return self._imageDownloadExecutor.submit(self._lazyFetchArtistImageTask, artistId, imagePath)
+        epoch, disconnected, _ = self.repo.getSpotifyCollectionState(self.user)
+        if not disconnected and self.repo.tryClaimImageDownload(artistId, _dbmod.IMAGE_KIND_ARTIST):
+            return self._imageDownloadExecutor.submit(
+                self._lazyFetchArtistImageTask, artistId, imagePath, epoch=epoch)
         return False
 
     def _lazyFetchArtistBioTask(self, artistId: str, artistName: str) -> bool:

@@ -30,6 +30,7 @@ def _bareDatabase():
     from Database.repository import Repository
     db = Database.__new__(Database)
     db._imageIdsLock = threading.RLock()
+    db._spotify_collection_lock = threading.RLock()
     temp_dir = tempfile.mkdtemp()
     db.repo = Repository(Path(temp_dir) / "test.db")
     db.user = "testuser"

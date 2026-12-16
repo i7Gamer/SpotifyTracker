@@ -367,7 +367,17 @@ class UserRegistryMixin:
                 if db.listener is not None:
                     db.listener.stop()
                 db.startListener(email=email)
+                db.startMetadataBackfiller()
         self._invalidateLoginCache(email)
+
+    def disconnectSpotify(self, username, email, db, *, expectedSessionVersion, expectedEpoch):
+        with self._userLock(username):
+            version = db.disconnectSpotify(
+                expectedSessionVersion=expectedSessionVersion, expectedEpoch=expectedEpoch)
+            if version is not None:
+                self._invalidateLoginCache(email)
+                self._milestoneChangeCache.pop(username, None)
+            return version
 
     def _invalidateLoginCache(self, email):
         """Drop this user's cached login result and fence any check already in
@@ -384,7 +394,14 @@ class UserRegistryMixin:
             return False
 
         username = self.repo.getUsernameForEmail(email)
-        if not username or self.repo.getUserCookies(username) is None:
+        if not username:
+            return False
+        # This is an existing, password-authenticated or signed app account,
+        # not an active Spotify session. Disconnect must not lock its owner
+        # out of remaining imports/preferences.
+        if self.repo.getSpotifyCollectionState(username)[1]:
+            return True
+        if self.repo.getUserCookies(username) is None:
             return False
 
         # isListenerLoggedIn() can make a live network call to Spotify - the result

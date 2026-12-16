@@ -1308,12 +1308,11 @@ class TestPushLoop(unittest.TestCase):
             #< after the seeding call, Spotify reports a different track: the
             #  change that arrived while pushes were silently dead
             manager.cluster = pushedCluster(trackUri="spotify:track:bbb", uid="uid-2")
-            if manager.connectCalls >= 2:
-                lpm.run = False
             return result
         manager.connect_device = connectThenAdvanceTheTrack
 
-        callback = MagicMock()
+        # Stop after observing the recovered change, not while its request is in flight.
+        callback = MagicMock(side_effect=lambda *_: setattr(lpm, "run", False))
         with patch("Database.Spotify.recentlyPlayed.time.monotonic", side_effect=steppingMonotonic):
             _runPushLoop(lpm, callback)
 

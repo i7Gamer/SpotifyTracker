@@ -198,15 +198,78 @@ class UserQueries:
         with conn:
             conn.execute("UPDATE users SET email=? WHERE username=?", (email, username))
 
-    def setUserCookies(self, username: str, cookies: dict) -> None:
-        # Encrypted at rest: these are a live Spotify session - see
-        # Database/secret_store.py.
+    def setUserCookies(self, username: str, cookies: dict, *, expectedEpoch=None,
+                       reconnect: bool = False) -> bool:
+        """Persist verified cookies, but only explicit epoch-bound reconnect can reopen."""
         conn = self._conn()
+        ciphertext = encryptSecret(json.dumps(cookies))
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            epoch, disconnected, _ = self.getSpotifyCollectionState(username)
+            if ((expectedEpoch is not None and epoch != expectedEpoch)
+                    or (disconnected and not (reconnect and expectedEpoch is not None and cookies))):
+                return False
+            changed = conn.execute("UPDATE users SET cookies_json=? WHERE username=?",
+                                   (ciphertext, username)).rowcount
+            if changed and disconnected:
+                conn.execute("UPDATE spotify_collection_control SET disconnected=0, epoch=epoch+1 "
+                             "WHERE username=?", (username,))
+            return bool(changed)
+
+    def getSpotifyCollectionState(self, username: str) -> tuple[int, bool, float]:
+        row = self._conn().execute(
+            "SELECT epoch, disconnected, cutoff FROM spotify_collection_control WHERE username=?",
+            (username,),
+        ).fetchone()
+        return (int(row[0]), bool(row[1]), float(row[2])) if row else (0, False, 0.0)
+
+    def disconnectSpotify(self, username: str, *, expectedSessionVersion: int,
+                          expectedEpoch: int) -> int | None:
+        """Purge only for the authorized generation; return the version this write committed."""
+        conn = self._conn()
+        # Share issuance and disconnect must not race past one another.
+        with self._shareWriteLock, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT COALESCE((SELECT epoch FROM spotify_collection_control WHERE username=?), 0)",
+                (username,),
+            ).fetchone()
+            if current[0] != expectedEpoch:
+                return None
+            committed = conn.execute(
+                "UPDATE users SET cookies_json=NULL, spotify_client_id=NULL, "
+                "spotify_client_secret=NULL, spotify_refresh_token=NULL, "
+                "spotify_needs_reauth=0, milestones_baseline_at=NULL, "
+                "session_version=session_version+1 WHERE username=? AND session_version=? "
+                "RETURNING session_version", (username, expectedSessionVersion),
+            ).fetchone()
+            if committed is None:
+                return None
             conn.execute(
-                "UPDATE users SET cookies_json=? WHERE username=?",
-                (encryptSecret(json.dumps(cookies)), username),
+                "INSERT INTO spotify_collection_control(username, epoch, disconnected, cutoff) "
+                "VALUES (?, 1, 1, ?) ON CONFLICT(username) DO UPDATE SET "
+                "epoch=epoch+1, disconnected=1, cutoff=max(cutoff, excluded.cutoff)",
+                (username, time.time()),
             )
+            conn.execute(
+                "DELETE FROM plays WHERE username=? AND (created_reason IN (?, ?) "
+                "OR created_reason LIKE ? ESCAPE '\\' OR created_reason LIKE ? ESCAPE '\\')",
+                (username, "listener_play", "web_api_backfill_play",
+                 r"listener\_play (user: %)", r"web\_api\_backfill\_play (user: %)"),
+            )
+            # Legacy live ingest kept account-tagged provenance in the shared
+            # catalog. Remove only this account's exact labels, not the tracks.
+            for stem in ("listener_play", "web_api_backfill_play"):
+                conn.execute("UPDATE tracks SET created_reason=? WHERE created_reason=?",
+                             (stem, f"{stem} (user: {username})"))
+            self._bumpUserWrappedGeneration(conn, username)
+            for table in ("user_wrapped", "share_links", "user_milestones"):
+                conn.execute(f"DELETE FROM {table} WHERE username=?", (username,))
+            # Sharing is mutual: either endpoint would otherwise still reveal
+            # this user's listening. Existing shares between others stay intact.
+            conn.execute("DELETE FROM user_shares WHERE requester_username=? OR recipient_username=?",
+                         (username, username))
+            return int(committed[0])
 
     def getUserCookies(self, username: str) -> dict | None:
         conn = self._conn()
@@ -309,19 +372,24 @@ class UserQueries:
         return cursor.rowcount > 0
 
     def updateUserSpotifyCredentials(self, username: str, clientId: str | None,
-                                     clientSecret: str | None, refreshToken: str | None) -> None:
+                                     clientSecret: str | None, refreshToken: str | None,
+                                     *, collectionEpoch: int | None = None) -> bool:
         # The client id is public (it appears in the OAuth authorize URL);
         # the secret and refresh token are encrypted at rest - see
         # Database/secret_store.py.
         conn = self._conn()
         with conn:
-            conn.execute(
-                "UPDATE users SET spotify_client_id = ?, spotify_client_secret = ?, spotify_refresh_token = ? WHERE username = ?",
-                (clientId,
-                 encryptSecret(clientSecret) if clientSecret else clientSecret,
-                 encryptSecret(refreshToken) if refreshToken else refreshToken,
-                 username)
-            )
+            # Conditional UPDATE protects a Web API credential exchange that
+            # finished after a disconnect, including after an explicit reconnect.
+            return conn.execute(
+                "UPDATE users SET spotify_client_id=?, spotify_client_secret=?, spotify_refresh_token=?, "
+                "spotify_needs_reauth=0 WHERE username=? AND "
+                "(? IS NULL OR (COALESCE((SELECT epoch FROM spotify_collection_control WHERE username=?), 0)=? "
+                "AND NOT EXISTS (SELECT 1 FROM spotify_collection_control WHERE username=? AND disconnected=1)))",
+                (clientId, encryptSecret(clientSecret) if clientSecret else clientSecret,
+                 encryptSecret(refreshToken) if refreshToken else refreshToken, username,
+                 collectionEpoch, username, collectionEpoch, username),
+            ).rowcount > 0
 
     def encryptStoredSecretsIfPlaintext(self) -> int:
         """Encrypt any users-table secret still stored as plaintext (rows

@@ -22,6 +22,8 @@ class SpotifyEnvTestCase(unittest.TestCase):
         app_inst.app.config["WTF_CSRF_ENABLED"] = False
         return app_inst
     def _login(self, dash, client):
+        dash.repo.upsertUser("alice", "alice@example.com")
+        dash.repo.setSpotifyNeedsReauth("alice", True)
         with client.session_transaction() as sess:
             sess["email"] = "alice@example.com"
             sess["username"] = "alice"
@@ -216,12 +218,11 @@ class TestSpotifyOAuthState(SpotifyEnvTestCase):
             mock_db = self._mockDb(mock_get_db)
             resp = client.get("/spotify-callback?code=good-code&state=expected-state")
 
-            mock_db.updateUserSpotifyCredentials.assert_called_once_with(
-                "my_id", "my_secret", "new-refresh-token")
-            # A fresh authorization always grants the scope /spotify-authorize
-            # requested - any stale "needs reauth" flag must be cleared
-            # immediately rather than waiting for the next backfill poll.
-            mock_db.setSpotifyNeedsReauth.assert_called_once_with(False)
+            mock_db.startListener.assert_called_once_with()
+            self.assertEqual(dash.repo.getUserSpotifyCredentials("alice")["refresh_token"],
+                             "new-refresh-token")
+            # The successful epoch-bound update clears the reauth flag atomically.
+            self.assertFalse(dash.repo.getSpotifyNeedsReauth("alice"))
             self.assertIn("success=", resp.headers["Location"])
 
             # Replay: the stored state was consumed by the first exchange, so
@@ -268,8 +269,9 @@ class TestCallbackWithoutRefreshToken(SpotifyEnvTestCase):
                 "refresh_token": "old-refresh-token"})
             resp = client.get(url)
 
-        mock_db.updateUserSpotifyCredentials.assert_called_once_with(
-            "my_id", "my_secret", "old-refresh-token")
+        mock_db.startListener.assert_called_once_with()
+        self.assertEqual(dash.repo.getUserSpotifyCredentials("alice")["refresh_token"],
+                         "old-refresh-token")
         self.assertIn("success=", resp.headers["Location"])
 
     def test_a_returned_refresh_token_wins_over_the_stored_one(self):
@@ -290,8 +292,9 @@ class TestCallbackWithoutRefreshToken(SpotifyEnvTestCase):
                 "refresh_token": "old-refresh-token"})
             resp = client.get(url)
 
-        mock_db.updateUserSpotifyCredentials.assert_called_once_with(
-            "my_id", "my_secret", "new-refresh-token")
+        mock_db.startListener.assert_called_once_with()
+        self.assertEqual(dash.repo.getUserSpotifyCredentials("alice")["refresh_token"],
+                         "new-refresh-token")
         self.assertIn("success=", resp.headers["Location"])
 
     def test_no_token_anywhere_is_an_error_not_a_silent_wipe(self):

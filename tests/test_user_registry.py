@@ -33,6 +33,8 @@ class _BareHost(UserRegistryMixin):
 
     def __init__(self, repo=None):
         self.repo = repo if repo is not None else MagicMock()
+        if isinstance(self.repo, MagicMock):
+            self.repo.getSpotifyCollectionState.return_value = (0, False, 0.0)
         self._stop_event = threading.Event()
         self._initUserRegistry()
 
