@@ -193,6 +193,10 @@ def _bareDatabase():
     db._stopEvent = threading.Event()
     db.shutdown_event = threading.Event()
     db._listener_lock = threading.Lock()
+    db._spotify_collection_lock = threading.RLock()
+    db._listenerGeneration = 0
+    db.repo = MagicMock()
+    db.repo.getSpotifyCollectionState.return_value = (0, False, 0.0)
     return db
 
 

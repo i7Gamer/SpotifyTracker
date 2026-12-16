@@ -258,9 +258,9 @@ class TestCredentialsSaveFailureIsGeneric(ProfileLastfmTestCase):
     @patch.dict(os.environ, {"SPOTIFY_CALLBACK_URL": "http://localhost:5000/spotify-callback"})
     def test_the_exception_text_stays_out_of_the_redirect(self):
         client = self._loginAs("alice", "alice@example.com")
-        self.db.updateUserSpotifyCredentials.side_effect = RuntimeError("no such table: spotify_secrets")
-
-        with self.assertLogs("routes.auth", level="WARNING") as logs:
+        with patch.object(self.dash.repo, "updateUserSpotifyCredentials",
+                          side_effect=RuntimeError("no such table: spotify_secrets")), \
+                self.assertLogs("routes.auth", level="WARNING") as logs:
             resp = client.post("/profile/connections",
                                data={"client_id": "my_id", "client_secret": "my_secret"})
 

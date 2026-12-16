@@ -626,31 +626,36 @@ class SpotifyDashboardApp(ViewModelMixin, PaginationMixin, DateRangeMixin, Wrapp
             # wholesale, including mid-import detection.
             if recalcEnabled and db.readProgress().get("status") == "running":
                 return
-            pending = db.consumeMilestoneRecalcFlag() if recalcEnabled else False
-            localNeedsRecalc = pending
-            rows = detectMilestonesDetailed(db, db.repo, username,
-                                            changeCache=self._milestoneChangeCache,
-                                            markSeen=pending)
-            recorded = len(rows)
-            # Date re-derivation strictly after detection so import-crossed
-            # rows exist first. Triggered by the end-of-batch flag or by any
-            # recorded crossing - the latter turns "when this pass noticed"
-            # timestamps into actual crossing times and self-heals a flag lost
-            # to a restart. Only the settled post-import pass may also prune
-            # rows the rewritten history no longer supports (removeUnsupported)
-            # - never organic passes, where a tightened skip threshold
-            # shrinking totals would delete rows only to re-notify them later.
-            # While the toggle is off the flag stays raised so enabling later
-            # catches up. See services/milestones.py recalculateMilestoneDates
-            # for details.
-            if recalcEnabled and (pending or recorded > 0):
-                recalculateMilestoneDates(db.repo, username, db.tz,
-                                          removeUnsupported=pending)
-                localNeedsRecalc = False
-            unseen = [r for r in rows if not r["seen"] and r["kind"] in EMAILED_MILESTONE_KINDS]
-            if unseen:
-                queue_email_notification(username, EVENT_MILESTONE_REACHED,
-                                         {"milestones": [formatMilestone(r) for r in unseen]})
+            with db._spotify_collection_lock:
+                epoch, disconnected, _ = self.repo.getSpotifyCollectionState(username)
+                if disconnected:
+                    return
+                pending = db.consumeMilestoneRecalcFlag() if recalcEnabled else False
+                localNeedsRecalc = pending
+                rows = detectMilestonesDetailed(db, db.repo, username,
+                                                changeCache=self._milestoneChangeCache,
+                                                markSeen=pending)
+                recorded = len(rows)
+                # Date re-derivation strictly after detection so import-crossed
+                # rows exist first. Triggered by the end-of-batch flag or by any
+                # recorded crossing - the latter turns "when this pass noticed"
+                # timestamps into actual crossing times and self-heals a flag lost
+                # to a restart. Only the settled post-import pass may also prune
+                # rows the rewritten history no longer supports (removeUnsupported)
+                # - never organic passes, where a tightened skip threshold
+                # shrinking totals would delete rows only to re-notify them later.
+                # While the toggle is off the flag stays raised so enabling later
+                # catches up. See services/milestones.py recalculateMilestoneDates
+                # for details.
+                if recalcEnabled and (pending or recorded > 0):
+                    recalculateMilestoneDates(db.repo, username, db.tz,
+                                              removeUnsupported=pending)
+                    localNeedsRecalc = False
+                unseen = [r for r in rows if not r["seen"] and r["kind"] in EMAILED_MILESTONE_KINDS]
+                if unseen:
+                    queue_email_notification(username, EVENT_MILESTONE_REACHED,
+                                             {"milestones": [formatMilestone(r) for r in unseen]},
+                                             collectionEpoch=epoch)
         except Exception as e:
             if localNeedsRecalc:
                 # Retry consumed import work, including partially applied

@@ -22,9 +22,10 @@ from Database.database import Database
 
 class SessionTrackingTestBase(unittest.TestCase):
     def _makeTestDb(self):
-        with patch('Database.database.Repository'), \
+        with patch('Database.database.Repository') as repoCtor, \
              patch('Database.database.AutoImporter'), \
              patch('Database.database.Path.exists', return_value=False):
+            repoCtor.return_value.getSpotifyCollectionState.return_value = (0, False, 0.0)
             db = Database(user="TestUser", email="test@example.com")
         self.addCleanup(db.stop)
         return db

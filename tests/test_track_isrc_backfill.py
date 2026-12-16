@@ -495,15 +495,18 @@ class TestPerIdIsrcLookups(DatabaseTestCase):
         conn = db.repo._conn()
         for i in range(10):
             _insertTrack(conn, f"{i:022d}")
-        mock_get.side_effect = lambda url, **kw: self._response(trackId=url.rsplit("/", 1)[-1])
+        import threading
+        stop = threading.Event()
 
-        stop = MagicMock()
-        #< not set at the gate, set once the third track is being considered
-        stop.is_set.side_effect = [False] + [False, False] + [True] * 40
+        def return_two_then_stop(url, **kw):
+            if mock_get.call_count == 2:
+                stop.set()
+            return self._response(trackId=url.rsplit("/", 1)[-1])
 
+        mock_get.side_effect = return_two_then_stop
         db._backfillTrackIsrcs(_token(), stop)
 
-        self.assertLess(mock_get.call_count, 10)
+        self.assertEqual(mock_get.call_count, 2)
         #< what it did fetch before stopping is still recorded: a shutdown is
         #  not a failure, and re-fetching it next start is wasted work
         self.assertGreater(

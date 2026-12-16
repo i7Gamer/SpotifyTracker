@@ -249,7 +249,13 @@ class ImportMixin:
         # durably committed, so it has no part in this transaction.
         try:
             conn = self._beginMetadataWrite()
-            impact = self.repo.upsertTrack(track, created_reason=created_reason)
+            # The catalog is shared; keep account attribution on the play, not the track.
+            catalogReason = created_reason
+            for stem in ("listener_play", "web_api_backfill_play"):
+                if created_reason == f"{stem} (user: {self.user})":
+                    catalogReason = stem
+                    break
+            impact = self.repo.upsertTrack(track, created_reason=catalogReason)
             # Classify against the current threshold + the track's duration (percent
             # mode needs it); a sub-threshold event now lands as is_skip=1 in plays
             # rather than in a separate table.
@@ -279,8 +285,7 @@ class ImportMixin:
             backfillPage.claim(matched, entry["playedAt"])
             if flaskDebugEnabled():
                 _dbmod.logger.info(
-                    "Skipping backfilled play for track %s (%s): a confirmed recording already exists "
-                    "for played_at=%s", entry["id"], track.get("name", "unknown"), entry["playedAt"])
+                    "Skipping backfilled play: a confirmed recording already exists.")
         self._logCommittedMetadataRepair("live", repairResult)
         try:
             self.updatePlaylists(entry.get("playedFrom"))
@@ -294,8 +299,6 @@ class ImportMixin:
     def appendTrackData(self, timestamp, track, timePlayed, context=None, source="listener",
                         *, backfillPage: BackfillPage | None = None):
         formatted_track = _dbmod.Client.formatTrack(track, timestamp, timePlayed, context=context)
-        track_id = track.get("id", "unknown")
-        track_name = track.get("name", "unknown")
         kwargs = {}
         if source == self.WEB_API_BACKFILL_SOURCE:
             # Page claims never enter Listener. A direct API insert still gets
@@ -306,8 +309,7 @@ class ImportMixin:
         was_inserted = self.appendMetadata(formatted_track, created_reason=created_reason, **kwargs)
         if was_inserted:
             _dbmod.logger.info(
-                "Recording play for user %s: track=%s (%s), timestamp=%s, duration=%dms, source=%s",
-                self.user, track_id, track_name, timestamp, timePlayed, source
+                "Recorded a play from %s", source
             )
         return was_inserted
 

@@ -522,6 +522,9 @@ class Database(MediaFetchMixin, ImportMixin, WorkerLifecycleMixin):
         # backoff that the session it was retrying toward already exists.
         self._listenerGeneration = 0
         self._listener_lock = threading.Lock()
+        # Serialize this account's collector callbacks and derived milestone
+        # updates with the privacy transaction, not with network shutdown joins.
+        self._spotify_collection_lock = threading.RLock()
 
         # Health monitoring: track listener state for graceful degradation
         self._health_lock = threading.RLock()

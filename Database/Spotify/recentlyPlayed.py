@@ -392,7 +392,7 @@ def _applyPushedState(self, manager, callback) -> None:
                        "- holding it for retry: %s", self.lastTrackUri or "no track", e)
 
 
-def _subscribeConnectState(manager):
+def _subscribeConnectState(manager, *, stillRunning=lambda: True):
     """Re-register with connect-state. True on success, False on a real failure,
     None when the shared limiter refused a slot.
 
@@ -401,6 +401,8 @@ def _subscribeConnectState(manager):
     listener off the push channel entirely: the same conflation that turned one
     rate-limit event into one per listener (see SpotifyLocallyRateLimitedError)."""
     if not SPOTIFY_LIMITER.acquire(timeout=SPOTIFY_ACQUIRE_TIMEOUT_SECONDS):
+        return None
+    if not stillRunning() or getattr(manager, "_deliberate_close", False):
         return None
     try:
         dump = manager.connect_device()
@@ -415,6 +417,8 @@ def _subscribeConnectState(manager):
     # all, and a subscription that silently stopped delivering while the socket
     # stayed healthy would freeze _state indefinitely. Now it refreshes at least
     # every CONNECT_STATE_RESUBSCRIBE_SECONDS.
+    if not stillRunning() or getattr(manager, "_deliberate_close", False):
+        return None
     if isinstance(dump, dict):
         _adoptCluster(manager, dump)
     return True
@@ -433,7 +437,7 @@ def _runPushLoop(self, callback) -> str:
     while self.run and subscribed is None:
         if getattr(manager, "_deliberate_close", False):
             return "stopped"
-        subscribed = _subscribeConnectState(manager)   #< None = paused, keep waiting
+        subscribed = _subscribeConnectState(manager, stillRunning=lambda: self.run)   #< None = paused, keep waiting
     if not self.run:
         return "stopped"
     if not subscribed:
@@ -463,6 +467,8 @@ def _runPushLoop(self, callback) -> str:
                 return "stopped"
 
             packet = manager.get_packet(timeout=PUSH_RECV_TIMEOUT_SECONDS)
+            if not self.run or getattr(manager, "_deliberate_close", False):
+                return "stopped"
             now = time.monotonic()
 
             if packet is not None:
@@ -482,7 +488,7 @@ def _runPushLoop(self, callback) -> str:
                 return "fallback"
 
             if now - lastSubscribeAt >= CONNECT_STATE_RESUBSCRIBE_SECONDS:
-                outcome = _subscribeConnectState(manager)
+                outcome = _subscribeConnectState(manager, stillRunning=lambda: self.run)
                 if outcome is None:
                     continue            #< paused, not failed; retry on a later pass
                 lastSubscribeAt = now
@@ -593,6 +599,8 @@ def _reconnectOrBackOff(self, consecutiveFailures: int):
 
     The wait goes through _sleepUntilStopped for the reason every wait in this
     file does - it is minutes long and the shutdown join is seconds."""
+    if not self.run or getattr(self.manager, "_deliberate_close", False):
+        return False, consecutiveFailures
     try:
         self.manager.reconnect()
     except Exception as reconnectErr:
@@ -650,6 +658,8 @@ def _pollLoopBody(self, callback, refreshInterval=3):
             # a backoff into a websocket reconnect, which is more
             # traffic, not less.
             continue
+        if not self.run or getattr(self.manager, "_deliberate_close", False):
+            return
         try:
             # Read through getattr: the stamp lives on the patched PlayerStatus
             # (Database/patches.py), and only appears once a renewal has
@@ -702,6 +712,8 @@ def _pollLoopBody(self, callback, refreshInterval=3):
                 _sleepUntilStopped(self, refreshInterval)
                 continue
 
+            if not self.run or getattr(self.manager, "_deliberate_close", False):
+                return
             consecutiveStateFailures = 0
             #< a reconnect is not the only thing that proves the websocket came
             #  back, and it is not even the usual one: a failed reconnect still
