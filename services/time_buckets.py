@@ -21,6 +21,7 @@ defaulted to the app-global timezone would re-base a play into the wrong
 day/week for any user whose profile timezone differs from it."""
 import datetime
 import logging
+import math
 
 from Database.utils import convertToDatetime, dateToString, startOfDay, startOfMonth, startOfWeek
 
@@ -97,6 +98,41 @@ def fillHeatmapGrid(rows, tz) -> list[list[dict]]:
     return grid
 
 
+def _hourLabels(start, end, tz):
+    """Unique local hours that actually occur in the half-open interval."""
+    utc = datetime.timezone.utc
+    cursor, end = start.astimezone(utc), end.astimezone(utc)
+    cap = datetime.timedelta(hours=MAX_TIME_SERIES_BUCKETS)
+    if end - cursor > cap:
+        logger.warning("Clamping hourly time series to the newest %d hours", MAX_TIME_SERIES_BUCKETS)
+        cursor = end - cap
+
+    labels = set()
+    while cursor < end:
+        local = cursor.astimezone(tz)
+        labels.add(bucketKey(local, "hour", tz))
+        remainder = datetime.timedelta(minutes=local.minute, seconds=local.second, microseconds=local.microsecond)
+        following = min(end, cursor + (datetime.timedelta(hours=1) - remainder))
+        offset = local.utcoffset()
+        if following.astimezone(tz).utcoffset() != offset:
+            # The offset changed before the next whole wall hour. Visit the
+            # change itself: e.g. 02:44:59 -> 03:45 in the Chatham Islands.
+            # IANA transitions are on whole UTC seconds; only these rare
+            # steps need a search. At most one change occurs within an hour.
+            low, high = math.floor(cursor.timestamp()), math.ceil(following.timestamp())
+            while high - low > 1:
+                middle = (low + high) // 2
+                if datetime.datetime.fromtimestamp(middle, tz).utcoffset() == offset:
+                    low = middle
+                else:
+                    high = middle
+            following = min(following, datetime.datetime.fromtimestamp(high, utc))
+        cursor = following
+    # A backward jump can revisit a nonadjacent label. Combine both folds in
+    # one bar and keep the chart in local-clock order.
+    return sorted(labels)
+
+
 def buildTimeSeries(rows, tz, groupBy: str = "day",
                      startDate: datetime.datetime | None = None,
                      endDate: datetime.datetime | None = None) -> list[dict]:
@@ -124,9 +160,17 @@ def buildTimeSeries(rows, tz, groupBy: str = "day",
         # rows are ordered by bucket start; the first/last bucket start in
         # local time bounds the same chart buckets the raw plays would.
         rangeStart = convertToDatetime(rows[0]["bucketStartTs"], tz=tz)
-        rangeEnd = convertToDatetime(rows[-1]["bucketStartTs"], tz=tz) + datetime.timedelta(seconds=1)
+        last = convertToDatetime(rows[-1]["bucketStartTs"], tz=tz)
+        # Adding in wall time would reset fold=1 to fold=0 during a repeat.
+        rangeEnd = (last.astimezone(datetime.timezone.utc) if groupBy == "hour" else last) + datetime.timedelta(seconds=1)
     else:
         return []
+
+    def gapFilled(key):
+        return buckets.get(key, {"label": key, "totalTimeListened": 0, "plays": 0, "skips": 0})
+
+    if groupBy == "hour":
+        return [gapFilled(key) for key in _hourLabels(rangeStart, rangeEnd, tz)]
 
     # The aligner walks the same local calendar bucketKey labels by, so it
     # takes the caller's timezone too - otherwise the gap-filled timeline
@@ -135,25 +179,6 @@ def buildTimeSeries(rows, tz, groupBy: str = "day",
         align = lambda d: startOfWeek(d, tz=tz)
         advance = lambda d: d + datetime.timedelta(days=7)
         minBucketDays = TIME_SERIES_MIN_BUCKET_DAYS["week"]
-    elif groupBy == "hour":
-        align = lambda d: d.replace(minute=0, second=0, microsecond=0)
-        # A plain `d + timedelta(hours=1)` only touches the naive fields of a
-        # zoneinfo-aware datetime - it never asks "is this wall-clock hour
-        # real". On the two DST-transition days that walks straight over the
-        # local hour that never happened (Europe/Berlin spring-forward:
-        # 02:00 skips to 03:00, so the naive walk still labels a bucket
-        # "02:00" that no play can ever land in) and, on fall-back, revisits
-        # the same wall-clock "02:00" label without ever reaching its second,
-        # later instant (fold=1) as a step of its own. Advancing via a UTC
-        # round-trip instead steps by a real elapsed hour, so the local wall
-        # time that comes out already reflects whatever the clock actually
-        # did at that boundary - the phantom hour is never produced, and the
-        # doubled one naturally re-lands on the same label (deduped below,
-        # rather than emitted as a second bucket) with both hours' rows
-        # already merged into it by the `buckets` dict above (keyed the same
-        # way, off the row's real bucketStartTs).
-        advance = lambda d: (d.astimezone(datetime.timezone.utc) + datetime.timedelta(hours=1)).astimezone(tz)
-        minBucketDays = TIME_SERIES_MIN_BUCKET_DAYS["hour"]
     elif groupBy == "month":
         # A fixed timedelta step doesn't work here since months vary in
         # length - advance to the 1st of the next calendar month instead.
@@ -186,12 +211,6 @@ def buildTimeSeries(rows, tz, groupBy: str = "day",
     result = []
     while cursor < rangeEnd:
         key = bucketKey(cursor, groupBy, tz)
-        # Only "hour" can ever repeat the PREVIOUS label: fall-back's UTC-real
-        # advance (above) steps through both instants of the doubled local
-        # hour, and both stringify to the same "HH:00" key. Every other
-        # groupBy's keys are already strictly increasing, so this is a no-op
-        # for them - not a second DST rule to keep in sync with the one above.
-        if not result or key != result[-1]["label"]:
-            result.append(buckets.get(key, {"label": key, "totalTimeListened": 0, "plays": 0, "skips": 0}))
+        result.append(gapFilled(key))
         cursor = advance(cursor)
     return result
