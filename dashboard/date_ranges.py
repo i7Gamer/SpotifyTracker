@@ -279,18 +279,31 @@ class DateRangeMixin:
         # (or last-month, or whatever the user's default is) data as "Yesterday".
         return labels.get(interval or default, "Yesterday")
 
-    def _embedTimeSeriesTextElements(self, timeSeries: list, groupBy: str | None = None) -> list:
+    def _embedTimeSeriesTextElements(self, timeSeries: list, groupBy: str | None = None,
+                                    *, startDate=None, endDate=None) -> list:
         """groupBy: when given (Charts page only - see chartsPage()'s call
         site), also stamps rangeStart/rangeEnd onto each bucket so
         static/js/charts.js's click-to-navigate can link a clicked bar to
         the Dashboard scoped to that exact bucket. Omitted elsewhere
         (Wrapped's own time-series chart, detail pages) since those charts
-        don't support click-navigation."""
+        don't support click-navigation. Date-only drilldowns must not extend
+        a partial week or month beyond the dates included in the chart."""
+        firstDay = startDate.date().isoformat() if startDate is not None else None
+        # The query end is exclusive; at local midnight the previous date is
+        # the final one counted, even on a daylight-saving transition day.
+        lastDay = ((endDate - timedelta(microseconds=1)).date().isoformat()
+                   if endDate is not None else None)
         for bucket in timeSeries:
             bucket["totalTimeListenedText"] = msToString(bucket["totalTimeListened"])
             bucketRange = self._timeSeriesBucketRange(bucket["label"], groupBy)
             if bucketRange is not None:
-                bucket["rangeStart"], bucket["rangeEnd"] = bucketRange
+                first, last = bucketRange
+                if firstDay is not None:
+                    first = max(first, firstDay)
+                if lastDay is not None:
+                    last = min(last, lastDay)
+                if first <= last:
+                    bucket["rangeStart"], bucket["rangeEnd"] = first, last
         return timeSeries
 
     @staticmethod

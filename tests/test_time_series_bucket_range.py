@@ -5,6 +5,8 @@ plain "YYYY-MM-DD" strings chosen to round-trip straight into
 _getDateRange's custom-range parsing, which treats its own endDate as
 inclusive (see _getDateRange's "+ timedelta(days=1)").
 """
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import unittest
 from unittest.mock import patch
 
@@ -72,6 +74,15 @@ class TestEmbedTimeSeriesTextElements(unittest.TestCase):
         self.assertEqual(result[0]["rangeStart"], "2026-07-06")
         self.assertEqual(result[0]["rangeEnd"], "2026-07-12")
         self.assertEqual(result[0]["totalTimeListenedText"], "1m 0s")
+
+    def test_partial_week_at_dst_is_clipped_to_one_selected_local_day(self):
+        dash = _makeApp()
+        zone = ZoneInfo("Europe/Zurich")
+        series = [{"label": "2026-03-23", "totalTimeListened": 1000, "plays": 1}]
+        bar = dash._embedTimeSeriesTextElements(
+            series, groupBy="week", startDate=datetime(2026, 3, 29, tzinfo=zone),
+            endDate=datetime(2026, 3, 30, tzinfo=zone))[0]
+        self.assertEqual((bar["rangeStart"], bar["rangeEnd"]), ("2026-03-29", "2026-03-29"))
 
     def test_omits_range_fields_when_groupby_not_given(self):
         """Wrapped's own call site (_buildWrappedContext) doesn't pass
