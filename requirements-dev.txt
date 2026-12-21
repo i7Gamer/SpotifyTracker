@@ -12,7 +12,7 @@
 # new pytest major can change collection or deprecate an API and turn CI red on
 # a push that touched none of it.
 pytest==9.2.0
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
 
 # Used to find untested paths - routes/system.py's three polled status
 # endpoints were found this way, at 78% with no test at all (they are at 100%
@@ -41,4 +41,4 @@ beautifulsoup4==4.15.0
 # Soup Sieve 2.10 caches the sibling :has() result incorrectly for the last of
 # three .card siblings before a section. The page-gap guard uses NOCACHE to
 # evaluate the shipped selector without that cache (tests/test_css_accessibility.py).
-soupsieve==4.1.4
+soupsieve==4.1.5
