@@ -85,6 +85,7 @@ Set `TZ` to **your** IANA zone or every play lands at the wrong local time. [`do
 - **Charts & Analytics** — interactive charts at hour/day/week/month/year granularity, a Top Genres breakdown, and a Listening Behavior card (shuffle, offline, Incognito, how plays ended, platforms) built from extended streaming history.
 - **Yearly Wrapped** — a per-year recap with category filters and top genres, shareable via links with custom expiration.
 - **Data Sharing & Comparison** — mutually accepted sharing, then a side-by-side Compare page with a taste-match score, shared genres and up to three songs to try from the other person’s displayed Top Songs by artists you’ve played. Picks exclude recordings in your saved play history. Your dashboard also shows what those people are playing right now.
+- **Disconnect Spotify** — Profile > Account stops tracking and removes your saved Spotify credentials, automatically collected listening, recaps, milestones and sharing links. Entries stored only as imports stay, and so do existing backups.
 - **Achievement Milestones** — lifetime play-count and listening-time thresholds, streaks and each new all-time #1 artist, surfaced as a topbar badge, dashboard cards and optional email.
 - **Personal Tagging & Playlist Export** — free-text tags on any song, artist or album, exportable as CSV, M3U or XSPF from `/playlists`.
 - **Detail Pages** — per-song/artist/album stats, biographies, an embedded Spotify player and an interactive play-history timeline with date headers, time gaps and skip filters.

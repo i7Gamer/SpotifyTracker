@@ -821,10 +821,12 @@ class MetadataBackfillMixin:
         import random
         if stop_event is None:
             stop_event = self.backfiller_stop_event
+        # No epoch check before the startup delay: startMetadataBackfiller just
+        # made it, the loop condition repeats it after the wait, and a read here
+        # would open this thread's SQLite connection up to minutes early (on
+        # Windows an open connection also locks the database file).
         if epoch is None:
             epoch = self.repo.getSpotifyCollectionState(self.user)[0]
-        if not self._spotifyEpochCurrent(epoch, stop_event):
-            return
         try:
             # 1. Random startup offset to prevent multiple user threads from starting at the same moment
             startup_delay = random.randint(self.BACKFILLER_MIN_START_DELAY, self.BACKFILLER_MAX_START_DELAY)
@@ -874,17 +876,24 @@ class MetadataBackfillMixin:
                     # ordering is also why it swallows its own failures.
                     self._backfillTrackIsrcs(getAccessToken, stop_event, epoch=epoch)
 
-                    with self._spotify_collection_lock:
-                        if not self._spotifyEpochCurrent(epoch, stop_event):
-                            break
-                        self._runTrackMergeIfDue()
-                        self._noteTokenHealth(getAccessToken, hasWebApiCreds)
+                    # Outside the collection lock: the matcher walks the whole
+                    # shared catalog and writes nothing of this account's, while
+                    # now-playing polls and the listener's callbacks would wait
+                    # behind it for as long as it runs.
+                    if not self._spotifyEpochCurrent(epoch, stop_event):
+                        break
+                    self._runTrackMergeIfDue()
 
                     #< here AND after the album branch's own use below, because
                     #  either step can be the one that asks for the token first
                     #  (this one has work in the steady state; the album queue
                     #  drains) - the token object remembers it was counted, so a
                     #  cycle is counted once either way
+                    with self._spotify_collection_lock:
+                        if not self._spotifyEpochCurrent(epoch, stop_event):
+                            break
+                        self._noteTokenHealth(getAccessToken, hasWebApiCreds)
+
                     if not self._runAlbumMetadataBatch(
                             getAccessToken, hasWebApiCreds, stop_event, epoch=epoch):
                         if stop_event.wait(self.BACKFILLER_IDLE_WAIT_SECONDS):

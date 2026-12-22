@@ -75,6 +75,57 @@ class TestSpotifyDisconnect(AppTestCase):
         with self.other_device.session_transaction() as sess:
             self.assertNotIn("username", sess)
 
+    def test_disconnect_lets_the_original_export_be_imported_again(self):
+        """An import merged into a tracked row goes with that row, and the page
+        tells the owner to keep the export for exactly that case - so the
+        content-hash gate must not answer "already imported" to it."""
+        self.repo.markFileImported("alice", "alice-hash")
+        self.repo.markFileImported("bob", "bob-hash")
+        self.repo.commit()
+        self.assertEqual(self._disconnect().status_code, 302)
+        self.assertFalse(self.repo.isFileImported("alice", "alice-hash"))
+        self.assertTrue(self.repo.isFileImported("bob", "bob-hash"))
+
+    def test_refused_cookie_login_keeps_the_current_app_session(self):
+        """Forgetting the reconnect checkbox must not sign the owner out: a
+        cookie-only account has no other way back into its session."""
+        self.assertEqual(self._disconnect().status_code, 302)
+        with patch.object(self.dash, "_verifyCookiesMatchEmail", return_value=True):
+            response = self.client.post("/login", data={"email": "alice@example.com",
+                                                        "cookies": "sp_dc=fixture"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"explicitly choose to reconnect", response.data)
+        with self.client.session_transaction() as sess:
+            self.assertEqual(sess.get("username"), "alice")
+
+    def test_backfiller_reads_nothing_before_its_startup_delay(self):
+        """The read would open the thread's SQLite connection for the whole
+        delay, which on Windows keeps the database file locked."""
+        #< still running when the loop starts, stopped by the delay itself
+        event = Mock(is_set=Mock(return_value=False), wait=Mock(return_value=True))
+        with patch.object(self.db.repo, "getSpotifyCollectionState", return_value=(0, False, 0.0)) as read:
+            self.db._metadataBackfillLoop(event, epoch=0)
+        event.wait.assert_called_once()
+        read.assert_not_called()
+
+    def test_instance_wide_track_merge_does_not_hold_the_collection_lock(self):
+        """getNowPlaying and the listener's callbacks take that lock; the
+        matcher walks the whole shared catalog and holds no account data."""
+        owned = []
+        event = threading.Event()
+
+        def merge():
+            owned.append(self.db._spotify_collection_lock._is_owned())
+            event.set()
+
+        with patch.object(self.db.repo, "isSpotifyApiBackfillEnabled", return_value=True), \
+             patch.object(self.db, "BACKFILLER_MIN_START_DELAY", 0), \
+             patch.object(self.db, "BACKFILLER_MAX_START_DELAY", 0), \
+             patch.object(self.db, "_backfillTrackIsrcs"), \
+             patch.object(self.db, "_runTrackMergeIfDue", side_effect=merge):
+            self.db._metadataBackfillLoop(event, epoch=0)
+        self.assertEqual(owned, [False])
+
     def test_persisted_epoch_stops_old_callbacks_and_restart(self):
         capture = Mock()
         stale = self.db._whileSpotifyConnected(0, capture)

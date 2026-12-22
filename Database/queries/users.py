@@ -263,7 +263,10 @@ class UserQueries:
                 conn.execute("UPDATE tracks SET created_reason=? WHERE created_reason=?",
                              (stem, f"{stem} (user: {username})"))
             self._bumpUserWrappedGeneration(conn, username)
-            for table in ("user_wrapped", "share_links", "user_milestones"):
+            # imported_files too: an import merged into a tracked row went with it
+            # above, and the content-hash gate would otherwise answer "already
+            # imported" when the owner puts the original export back.
+            for table in ("user_wrapped", "share_links", "user_milestones", "imported_files"):
                 conn.execute(f"DELETE FROM {table} WHERE username=?", (username,))
             # Sharing is mutual: either endpoint would otherwise still reveal
             # this user's listening. Existing shares between others stay intact.

@@ -276,8 +276,6 @@ def register(app, dashboard):
                 "login.html", email=email, next=nextUrl, cookieError=True,
                 error=REGISTRATION_CLOSED_ERROR)
 
-        session.clear()   #< a login is a user switch - see the password branch above
-        session.permanent = True
         # get_or_create_user/get_user_db manage their own locking and can
         # start a listener (a live network call) - kept outside the session
         # lock so logging one user in doesn't block everyone else.
@@ -289,6 +287,11 @@ def register(app, dashboard):
                 "login.html", email=email, next=nextUrl, cookieError=True,
                 error="Spotify is disconnected or changed while checking the cookies. "
                       "Use your app password, or explicitly choose to reconnect Spotify and try again.")
+        # A login is a user switch - see the password branch above. Only once the
+        # cookies were accepted: a refused reconnect must leave a disconnected,
+        # cookie-only account signed in, since it has no password to return with.
+        session.clear()
+        session.permanent = True
         if username in dashboard.user_databases:
             # Returning user re-logging in (e.g. after their session
             # expired) - restart their listener against the fresh cookies
