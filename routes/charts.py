@@ -1161,7 +1161,7 @@ def register(app, dashboard):
         timeSeries = dashboard._embedTimeSeriesTextElements(
             db.getListeningTimeSeries(startDate=startDate, endDate=endDate, groupBy=timeSeriesGroupBy,
                                        bucketRows=bucketRows),
-            groupBy=timeSeriesGroupBy,
+            groupBy=timeSeriesGroupBy, startDate=startDate, endDate=endDate,
         )
         heatmap = dashboard._embedHeatmapTextElements(
             db.getHourOfDayHeatmap(startDate=startDate, endDate=endDate, bucketRows=bucketRows))
