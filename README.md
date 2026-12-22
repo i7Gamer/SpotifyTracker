@@ -20,15 +20,12 @@ If you find it useful, consider giving the [repo](https://github.com/i7Gamer/Spo
 <img src="docs/screenshots/dashboard.jpg" alt="The dashboard: listening streak, trend cards, a contribution-style calendar and milestone progress" width="900">
 
 <details>
-<summary><b>More screenshots</b> — Overview, Top Songs, Wrapped, Compare, Genres, song detail, Admin</summary>
+<summary><b>More screenshots</b> — Top Songs, Compare, Genres and song detail</summary>
 
-<img src="docs/screenshots/overview.jpg" alt="Overview page" width="900">
 <img src="docs/screenshots/top-songs.jpg" alt="Top Songs" width="900">
-<img src="docs/screenshots/wrapped.jpg" alt="Yearly Wrapped" width="900">
 <img src="docs/screenshots/compare.jpg" alt="Compare page" width="900">
 <img src="docs/screenshots/genres.jpg" alt="Genres page" width="900">
 <img src="docs/screenshots/song-detail.jpg" alt="Song detail page" width="900">
-<img src="docs/screenshots/admin.jpg" alt="Admin console" width="900">
 
 </details>
 
@@ -83,7 +80,7 @@ Set `TZ` to **your** IANA zone or every play lands at the wrong local time. [`do
 - **Listening History** — a `/history` page with instant AJAX filtering, plus a contribution-style streak calendar on the dashboard.
 - **Trend Insights** — dashboard cards for your current Obsession, a Rediscovery (or Fresh Find), and a Forgotten Favorite. Open that card’s mix to revisit up to 20 songs with at least two full plays and no full play in the last 180 days. Download the displayed mix as CSV, M3U or XSPF without writing to Spotify.
 - **Charts & Analytics** — interactive charts at hour/day/week/month/year granularity, a Top Genres breakdown, and a Listening Behavior card (shuffle, offline, Incognito, how plays ended, platforms) built from extended streaming history.
-- **Yearly Wrapped** — a per-year recap with category filters and top genres, shareable via links with custom expiration.
+- **Year in Review** — a per-year recap with category filters and top genres, shareable via links with custom expiration.
 - **Data Sharing & Comparison** — mutually accepted sharing, then a side-by-side Compare page with a taste-match score, shared genres and up to three songs to try from the other person’s displayed Top Songs by artists you’ve played. Picks exclude recordings in your saved play history. Your dashboard also shows what those people are playing right now.
 - **Achievement Milestones** — lifetime play-count and listening-time thresholds, streaks and each new all-time #1 artist, surfaced as a topbar badge, dashboard cards and optional email.
 - **Personal Tagging & Playlist Export** — free-text tags on any song, artist or album, exportable as CSV, M3U or XSPF from `/playlists`.
@@ -182,7 +179,7 @@ Backfills plays the live listener missed. Requires `SPOTIFY_CALLBACK_URL`:
 3. Set `SPOTIFY_CALLBACK_URL` to that exact URL.
 4. Link your account under Profile > Connections, which appears once the variable is set.
 
-Fallback `Unknown track` metadata is repaired when a later live play, history import, history response or catalog backfill supplies the real track. Repairs invalidate affected cached Wrapped results in the same transaction; large repair scopes clear the whole Wrapped cache, which rebuilds normally. History repair reuses the response already fetched, and catalog repair keeps its existing cadence and batch budget. Historical play and skip fields are preserved; to reclassify old skips after durations are repaired, save the admin skip settings to run the bulk reclassification.
+Fallback `Unknown track` metadata is repaired when a later live play, history import, history response or catalog backfill supplies the real track. Repairs invalidate affected cached Year in Review results in the same transaction; large repair scopes clear the whole Year in Review cache, which rebuilds normally. History repair reuses the response already fetched, and catalog repair keeps its existing cadence and batch budget. Historical play and skip fields are preserved; to reclassify old skips after durations are repaired, save the admin skip settings to run the bulk reclassification.
 
 ### Genre data (Last.fm)
 
@@ -191,7 +188,7 @@ Each user adds their own [Last.fm](https://www.last.fm) API key to have a backgr
 1. Create a free key on the [Last.fm API account page](https://www.last.fm/api/account/create) (no scrobbling account required).
 2. Paste it into Profile > Connections.
 3. The worker starts with your most-played artists, albums and songs, respecting Last.fm's rate limits. Once your library is covered it keeps backfilling everyone else's, since the catalog is shared.
-4. Track progress on the Overview page. Genre breakdowns unlock on Charts, Wrapped and Compare once enough of your history has data.
+4. Track progress on the Overview page. Genre breakdowns unlock on Charts, Year in Review and Compare once enough of your history has data.
 
 Songs and albums Last.fm has no tags for inherit their artist's genres; the admin console toggles whether those inherited genres count towards progress and stats.
 

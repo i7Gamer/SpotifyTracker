@@ -182,7 +182,7 @@
         ("📈", "New users (30d)", registration_counts.last_30_days, "Accounts registered in the last 30 days"),
         ("⏳", "Pending shares", instance_share_counts.pending, "Share requests sent but not yet accepted"),
         ("🤝", "Accepted shares", instance_share_counts.accepted, "Mutually accepted data-sharing pairs"),
-        ("🔗", "Wrapped links", active_share_links_count, "Active public Wrapped share links - no-login links to a user's own yearly recap")
+        ("🔗", "Year in Review links", active_share_links_count, "Active public Year in Review share links - no-login links to a user's own yearly recap")
       ] %}
       <article class="card stats-card" title="{{ hint }}">
         <div class="stats-card-icon">{{ icon }}</div>
@@ -354,7 +354,7 @@
           <span class="badge badge-warning">IDLE: {{ auto_importer_worker_summary.idle }}</span>
         </div>
 
-        <p class="admin-worker-label">Wrapped Calculation Workers</p>
+        <p class="admin-worker-label">Year in Review Calculation Workers</p>
         <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
           <span class="badge badge-success">RUNNING: {{ wrapped_worker_summary.running }}</span>
           <span class="badge badge-warning">IDLE: {{ wrapped_worker_summary.idle }}</span>
@@ -559,7 +559,7 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
             <label class="admin-check-label" style="margin-bottom: 0.6rem;">
               <input type="checkbox" name="lastfm_backfill" value="1" {% if lastfm_backfill_enabled %}checked{% endif %}>
-              Genre backfill (genre insights on Charts, Wrapped, Compare and track/album/artist pages)
+              Genre backfill (genre insights on Charts, Year in Review, Compare and track/album/artist pages)
             </label>
             <label class="admin-check-label" style="margin-bottom: 0.6rem;">
               <input type="checkbox" name="artist_bio" value="1" {% if artist_bio_enabled %}checked{% endif %}>
@@ -638,7 +638,7 @@
                'Compare page and share requests on Profile', '0.6rem'),
               ('registration', 'New user registration', registration_enabled,
                none, '0.6rem'),
-              ('share_links', 'Public Wrapped share links', share_links_enabled,
+              ('share_links', 'Public Year in Review share links', share_links_enabled,
                "no-login links to a user's own yearly recap", '0.6rem'),
               ('email_verification', 'Cookie–email verification at login', email_verification_enabled,
                "stops one user claiming another's account", '0.6rem'),

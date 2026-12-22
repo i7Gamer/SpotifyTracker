@@ -3,7 +3,7 @@
 
 {# h2: the dialog opens straight under the page's h1. The font-size is the
    h3 it used to be, so the level move drew nothing new. #}
-<h2 id="shareLinkModalTitle" style="margin: 0 0 0.75rem; font-size: 1.17em;">Share this Wrapped</h2>
+<h2 id="shareLinkModalTitle" style="margin: 0 0 0.75rem; font-size: 1.17em;">Share this Year in Review</h2>
 
 {# One row's markup, shared by the current/all-years list below and the
    other-years list further down (2026-09-02 review, WP-6) - they used to
@@ -69,7 +69,7 @@
 {% if yearAtCap and allYearsAtCap %}
   <p style="color: var(--muted); font-size: 0.9rem; margin: 0;">You've reached the limit of {{ shareLinkMaxPerBucket }} links for {{ year }} and {{ shareLinkMaxPerBucket }} for all years. Revoke one above to create another.</p>
 {% else %}
-  <p style="color: var(--muted); font-size: 0.9rem; margin: 0 0 0.75rem;">Create a public, no-login link to share your {{ year }} Wrapped.</p>
+  <p style="color: var(--muted); font-size: 0.9rem; margin: 0 0 0.75rem;">Create a public, no-login link to share your {{ year }} Year in Review.</p>
   <form method="post" action="{{ url_for('createWrappedShareLink', year=year) }}" class="share-link-create-form" style="display: flex; flex-direction: column; align-items: stretch; gap: 0.75rem;">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
     {% if yearAtCap %}

@@ -484,7 +484,7 @@ class TestAdminUserSettingsHints(AdminRouteTestBase):
     # &#39;), for every checkbox whose tail became a hint.
     _HINTS = {
         "Data sharing": "Compare page and share requests on Profile",
-        "Public Wrapped share links": "no-login links to a user&#39;s own yearly recap",
+        "Public Year in Review share links": "no-login links to a user&#39;s own yearly recap",
         "Cookie–email verification at login": "stops one user claiming another&#39;s account",
         "Achievement milestones": "topbar badge, plus the Milestones and Next milestones cards on the dashboard",
         "Treat imported history as the milestone source of truth":
@@ -1963,7 +1963,7 @@ class TestAdminInsightsLayout(AdminRouteTestBase):
         "Last.fm Album Bio Workers",
         "Last.fm Artist Bio Workers",
         "Auto-Importer Watchdogs",
-        "Wrapped Calculation Workers",
+        "Year in Review Calculation Workers",
     )
 
     # Instance-scoped, one of each per install rather than one per account.
@@ -2147,7 +2147,7 @@ class TestAdminInsightsLayout(AdminRouteTestBase):
         self._assertTile(body, "New users (30d)", 9)
         self._assertTile(body, "Pending shares", 3)
         self._assertTile(body, "Accepted shares", 4)
-        self._assertTile(body, "Wrapped links", 6)
+        self._assertTile(body, "Year in Review links", 6)
 
     def test_activity_heading_and_description_render_inline(self):
         """The description rides on the heading's baseline rather than on its
