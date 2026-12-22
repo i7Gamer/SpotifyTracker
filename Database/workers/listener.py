@@ -228,7 +228,7 @@ class ListenerMixin:
         self._stopEvent.wait(timeout)
         return self._stopRequested() or self._reconnectSuperseded(generation)
 
-    def _makeOnStaleCallback(self) -> callable:
+    def _makeOnStaleCallback(self, *, epoch=None, expectedGeneration=None) -> callable:
         """Create an onStale callback that retries with exponential backoff.
         Called when the listener detects a stale feed or auth error and needs
         to reconnect with fresh cookies/session. `reason` is the listener's
@@ -238,10 +238,14 @@ class ListenerMixin:
             #< captured before the first attempt: if anyone else installs a
             #  listener while this loop is parked, the session it is retrying
             #  toward already exists and reconnecting again would replace it
-            generation = self._listenerGeneration
-            with self._health_lock:
-                self.listener_health = "DEGRADED"
-                self.listener_error_count += 1
+            generation = self._listenerGeneration if expectedGeneration is None else expectedGeneration
+            with self._spotify_collection_lock:
+                if ((epoch is not None and not self._spotifyEpochCurrent(epoch))
+                        or self._reconnectSuperseded(generation)):
+                    return
+                with self._health_lock:
+                    self.listener_health = "DEGRADED"
+                    self.listener_error_count += 1
 
             for attempt in range(self.RECONNECT_MAX_RETRIES):
                 if attempt > 0:
@@ -276,7 +280,9 @@ class ListenerMixin:
                     # stale check now needs evidence of unrecorded playback
                     # (see _staleFeedBrokenReason), but the level still fits.
                     _dbmod.logger.debug("Attempting to reconnect (attempt %d/%d)", attempt + 1, self.RECONNECT_MAX_RETRIES)
-                    if self.startListener(email=self.email, rebuildReason=reason) is False:
+                    options = {} if epoch is None else {"expectedEpoch": epoch,
+                                                        "expectedGeneration": generation}
+                    if self.startListener(email=self.email, rebuildReason=reason, **options) is False:
                         _dbmod.logger.info("Reconnection abandoned for user %s: stop requested", self.user)
                         return
                     if attempt == 0:
@@ -301,7 +307,74 @@ class ListenerMixin:
 
         return onStaleWithBackoff
 
-    def startListener(self, cookiesFile=None, email=None, rebuildReason=None) -> bool:
+    def _spotifyEpochCurrent(self, epoch, stop_event=None):
+        if stop_event is not None and stop_event.is_set():
+            return False
+        current, disconnected, _ = self.repo.getSpotifyCollectionState(self.user)
+        return not disconnected and current == epoch
+
+    def _whileSpotifyConnected(self, epoch, callback, *, timestamped=False, generation=None):
+        def guarded(*args, **kwargs):
+            with self._spotify_collection_lock:
+                current, disconnected, cutoff = self.repo.getSpotifyCollectionState(self.user)
+                if (disconnected or current != epoch
+                        or (generation is not None and generation != self._listenerGeneration)):
+                    return None
+                if not timestamped:
+                    return callback(*args, **kwargs)
+                if cutoff:
+                    # Keep the pre-disconnect replay filter on the same epoch
+                    # as queued art originating in the admitted callback.
+                    items = [item for item in args[0]
+                             if _dbmod.timeToInt(item.get("played_at")) > cutoff]
+                    args = (items, *args[1:])
+                token = self._collectionImageEpoch.set(epoch)
+                try:
+                    return callback(*args, **kwargs)
+                finally:
+                    self._collectionImageEpoch.reset(token)
+        return guarded
+
+    def disconnectSpotify(self, *, expectedSessionVersion, expectedEpoch):
+        # Waiting for a worker to stop while it waits for this lock deadlocks.
+        # Fence/delete first under the callback lock, then detach, then join.
+        with self._listener_lock:
+            with self._spotify_collection_lock:
+                version = self.repo.disconnectSpotify(
+                    self.user, expectedSessionVersion=expectedSessionVersion, expectedEpoch=expectedEpoch)
+                if version is None:
+                    return None
+                # Fence pending token refreshes as well as the bearer stored
+                # locally; an old refresh must not repopulate this cache.
+                self._webApiTokenCache = None
+                self.backfiller_stop_event.set()
+                listener, self.listener = self.listener, None
+                self.noteListenerSuperseded()
+                # Signal the cookie manager before either worker can block a
+                # join. Signal-only: no network and no join under this lock.
+                if listener is not None:
+                    try:
+                        listener.signalStop()
+                    except Exception as e:
+                        _dbmod.logger.warning("Could not signal Spotify listener stop for user %s: %s",
+                                              self.user, _dbmod.parseError(e))
+                with self._health_lock:
+                    self.listener_health = "DEAD"
+                    self.listener_last_error = "Spotify disconnected"
+                    self.listener_last_poll_time = None
+        self.stopMetadataBackfiller()
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception as e:
+                # The persisted fence is committed and still refuses this
+                # worker's callbacks, even if a network call is outstanding.
+                _dbmod.logger.warning("Could not finish Spotify listener stop for user %s: %s",
+                                      self.user, _dbmod.parseError(e))
+        return version
+
+    def startListener(self, cookiesFile=None, email=None, rebuildReason=None, *,
+                      expectedEpoch=None, expectedGeneration=None) -> bool:
         """(Re)build and start this user's listener. Returns False when the
         start was refused or abandoned because stop/shutdown was requested;
         True otherwise. The whole body holds _listener_lock: concurrent
@@ -319,6 +392,14 @@ class ListenerMixin:
             if self._stopRequested():
                 _dbmod.logger.info("Not starting listener for user %s: stop requested", self.user)
                 return False
+            epoch, disconnected, _ = self.repo.getSpotifyCollectionState(self.user)
+            if (disconnected or (expectedEpoch is not None and expectedEpoch != epoch)
+                    or self._reconnectSuperseded(expectedGeneration)):
+                return False
+            incomingGeneration = self._listenerGeneration + 1
+            def guarded(expectedEpoch, callback, **kwargs):
+                return self._whileSpotifyConnected(
+                    expectedEpoch, callback, generation=incomingGeneration, **kwargs)
             if cookiesFile:
                 self.cookiesFile = cookiesFile
             if email:
@@ -342,12 +423,12 @@ class ListenerMixin:
                     _dbmod.logger.error("Failed to stop existing listener for user %s: %s", self.user, _dbmod.parseError(e))
             newListener = self._withCookiesFile(lambda cf: _dbmod.Listener(
                 cf, email=self.email, user=self.user,
-                get_credentials=self.getUserSpotifyCredentials,
-                get_backfill_enabled=self.repo.isSpotifyApiBackfillEnabled,
-                on_scope_status_change=self.setSpotifyNeedsReauth,
+                get_credentials=guarded(epoch, self.getUserSpotifyCredentials),
+                get_backfill_enabled=guarded(epoch, self.repo.isSpotifyApiBackfillEnabled),
+                on_scope_status_change=guarded(epoch, self.setSpotifyNeedsReauth),
                 get_recorded_track_ids=self.getRecentlyRecordedTrackIds,
-                process_backfill_page=self.process_backfill_page))
-            if self._stopRequested():
+                process_backfill_page=guarded(epoch, self.process_backfill_page, timestamped=True)))
+            if self._stopRequested() or not self._spotifyEpochCurrent(epoch):
                 # stop() gave up waiting on this lock while the (slow,
                 # uninterruptible) Listener login above was in flight - tear
                 # the fresh listener down instead of leaving an orphan running
@@ -358,10 +439,12 @@ class ListenerMixin:
                 except Exception as e:
                     _dbmod.logger.error("Failed to stop just-built listener for user %s: %s", self.user, _dbmod.parseError(e))
                 return False
-            self.listener = newListener
-            #< a listener now exists: any reconnect backoff still parked from an
-            #  earlier failure is retrying toward a session that is already here
-            self.noteListenerSuperseded()
+            with self._spotify_collection_lock:
+                newListener._collectionRequestAllowed = guarded(epoch, lambda: True)
+                self.listener = newListener
+                # Install and generation change are one publication boundary
+                # with respect to callbacks from the former listener.
+                self.noteListenerSuperseded()
             with self._health_lock:
                 # The session ledger: even a build that turns out contaminated
                 # or login-failed constructed a session, so it counts.
@@ -405,9 +488,9 @@ class ListenerMixin:
                 # event, unlike the reconnect churn that surrounds it.
                 _dbmod.logger.info("Listener started for user %s", self.user)
             self.listener.startListener_thread(
-                callback=self._addToDatabaseFromListener,
-                onStale=self._makeOnStaleCallback(),
-                onWebApiSnapshot=self._reconcileWithWebApiHistory,
+                callback=guarded(epoch, self._addToDatabaseFromListener, timestamped=True),
+                onStale=self._makeOnStaleCallback(epoch=epoch, expectedGeneration=incomingGeneration),
+                onWebApiSnapshot=guarded(epoch, self._reconcileWithWebApiHistory, timestamped=True),
             )
         return True
 
@@ -638,8 +721,11 @@ class ListenerMixin:
         getFriendsNowPlaying) and answers the same question against the viewer
         instead. The keys stay in the payload either way, so nothing downstream
         has to learn about the distinction."""
-        if self.listener is None:
-            return None
+        with self._spotify_collection_lock:
+            listener = self.listener
+            epoch, disconnected, _ = self.repo.getSpotifyCollectionState(self.user)
+            if listener is None or disconnected:
+                return None
         # A listener that is no longer recording has nothing to show, whatever
         # its cached state says. The staleness cut below only reaches a PLAYING
         # snapshot (a paused one has no duration to run out), and stop() never
@@ -648,9 +734,11 @@ class ListenerMixin:
         # frozen position, like a live paused session, until the login check
         # rebuilt it. `run` is the flag signalStop already flips; the cached
         # state itself is deliberately left alone (it feeds the position math).
-        if self.listener_health == "DEAD" or not getattr(self.listener, "run", True):
+        if self.listener_health == "DEAD" or not getattr(listener, "run", True):
             return None
-        state = self.listener.getConnectPlayerState()
+        state = listener.getConnectPlayerState()
+        if listener is not self.listener:
+            return None
         if not state or not state.get("is_playing"):
             return None
         stateTrack = state.get("track") or {}
@@ -702,7 +790,11 @@ class ListenerMixin:
             # poll (or shortly after). saveTrackImg is fire-and-forget and
             # already deduped via tryClaimImageDownload.
             if imageId and imageUrl:
-                self.saveTrackImg(imageUrl, imageId)
+                token = self._collectionImageEpoch.set(epoch)
+                try:
+                    self.saveTrackImg(imageUrl, imageId)
+                finally:
+                    self._collectionImageEpoch.reset(token)
 
         if not name:
             return None   #< nothing presentable to show
@@ -753,9 +845,10 @@ class ListenerMixin:
         self.autoImporter.start()
 
     def isListenerLoggedIn(self):
-        if self.listener is None:
+        listener = self.listener
+        if listener is None:
             return False
-        return self.listener.isLoggedIn()
+        return bool(listener.isLoggedIn()) and listener is self.listener
 
     def getListenerHealth(self) -> dict:
         """Get current listener health status for displaying to user."""

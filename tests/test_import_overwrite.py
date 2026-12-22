@@ -1049,6 +1049,19 @@ class TestMusicoletOverwriteAbortEndToEnd(_OverwriteTestBase):
         self.assertEqual(self._playedAts(db), before,
                          "the abort must land before the covered-range delete")
 
+    def test_two_library_rows_of_one_song_still_overwrite(self):
+        """An album copy and a singles copy resolve to one track, and every row
+        restarts the synthetic clock at the same anchor. Their first plays then
+        share a key with slightly different file lengths - two copies, not two
+        contradicting reports of one listen, so nothing is there to refuse."""
+        otherCopy = "/music/single.mp3,Good Song,Good Artist,Single,Good Artist,,Pop,2020,200456,1"
+        for rows in ([self._GOOD_ROW, otherCopy], [otherCopy, self._GOOD_ROW]):
+            with self.subTest(first=rows[0]):
+                db = self._makeDb({}, [])
+                outcomes = self._runReal(db, "\n".join([self._HEADER, *rows]))
+                self.assertEqual(outcomes, ["imported"], db.readProgress()["message"])
+                self.assertEqual(len(self._playedAts(db)), 2)
+
     def test_a_well_formed_file_still_overwrites(self):
         """The other direction: the counters run on every Musicolet import
         now, so over-counting a readable row would turn every overwrite into

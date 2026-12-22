@@ -33,6 +33,9 @@ class ShareQueries:
         pending request existed, so this counts as accepting it), or
         "already_accepted" (the two already share - nothing changed)."""
         with self._shareWriteLock:
+            if (self.getSpotifyCollectionState(requester)[1]
+                    or self.getSpotifyCollectionState(recipient)[1]):
+                return "disconnected"
             conn = self._conn()
             with conn:
                 if conn.execute(
@@ -158,7 +161,9 @@ class ShareQueries:
             if accept:
                 cursor = conn.execute(
                     "UPDATE user_shares SET status=?, responded_at=? "
-                    "WHERE id=? AND recipient_username=? AND status=?",
+                    "WHERE id=? AND recipient_username=? AND status=? AND NOT EXISTS ("
+                    "SELECT 1 FROM spotify_collection_control sc WHERE sc.disconnected=1 "
+                    "AND sc.username IN (user_shares.requester_username, user_shares.recipient_username))",
                     (self.SHARE_STATUS_ACCEPTED, time.time(), shareId, actingUsername, self.SHARE_STATUS_PENDING),
                 )
             else:
@@ -204,11 +209,14 @@ class ShareQueries:
         expiresAt = now + expiresInSeconds if expiresInSeconds is not None else None
         conn = self._conn()
         with conn:
-            conn.execute(
+            written = conn.execute(
                 "INSERT INTO share_links (token, username, kind, year, created_at, expires_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (token, username, kind, year, now, expiresAt),
+                "SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS ("
+                "SELECT 1 FROM spotify_collection_control WHERE username=? AND disconnected=1)",
+                (token, username, kind, year, now, expiresAt, username),
             )
+        if not written.rowcount:
+            raise PermissionError("Sharing is disabled while Spotify is disconnected.")
         return token
 
     def createShareLinkIfUnderCap(self, username: str, kind: str, year: int | None,
@@ -260,7 +268,9 @@ class ShareQueries:
         conn = self._conn()
         self._purgeExpiredShareLinks(conn, extraWhere=" AND token=?", params=(token,))
         row = conn.execute(
-            "SELECT id, token, username, kind, year, created_at, expires_at FROM share_links WHERE token=?",
+            "SELECT id, token, username, kind, year, created_at, expires_at FROM share_links "
+            "WHERE token=? AND NOT EXISTS (SELECT 1 FROM spotify_collection_control sc "
+            "WHERE sc.username=share_links.username AND sc.disconnected=1)",
             (token,),
         ).fetchone()
         return dict(row) if row else None

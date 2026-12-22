@@ -25,6 +25,7 @@ def tokenDb(tmp_path):
     db = Database.__new__(Database)
     db.user = "alice"
     db.repo = Repository(tmp_path / "tokens.db")
+    db._spotify_collection_lock = threading.RLock()
     db.repo.upsertUser(db.user, "alice@example.com")
     db._webApiTokenCache = None
     yield db

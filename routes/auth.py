@@ -24,7 +24,7 @@ from config import (
     PASSWORD_MIN_LENGTH, RATE_LIMIT_ERROR_MESSAGE, SPOTIFY_OAUTH_STATE_NUM_BYTES,
     SPOTIFY_OAUTH_STATE_SESSION_KEY, DISPLAY_NAME_MIN_LENGTH,
     DISPLAY_NAME_MAX_LENGTH, DISPLAY_NAME_ALLOWED_PATTERN, TOP_LIST_DEFAULT_WINDOW,
-    SPOTIFY_AUTH_TIMEOUT_SECONDS, SPOTIFY_CALLBACK_URL_ENV_VAR,
+    SPOTIFY_AUTH_TIMEOUT_SECONDS, SPOTIFY_CALLBACK_URL_ENV_VAR, SESSION_VERSION_KEY,
 )
 from dashboard.date_ranges import SETTABLE_INTERVALS
 from Database.Spotify.cookies import parseCookieString
@@ -253,6 +253,9 @@ def register(app, dashboard):
                 "login.html", email=email, next=nextUrl, cookieError=True,
                 error="Email and cookies are both required.")
 
+        candidateUsername = dashboard.repo.getUsernameForEmail(email)
+        pendingEpoch = (dashboard.repo.getSpotifyCollectionState(candidateUsername)[0]
+                        if candidateUsername else 0)
         parsedCookies = _verifiedCookies(cookies, email)
         if parsedCookies is None:
             return render_template(
@@ -273,13 +276,22 @@ def register(app, dashboard):
                 "login.html", email=email, next=nextUrl, cookieError=True,
                 error=REGISTRATION_CLOSED_ERROR)
 
-        session.clear()   #< a login is a user switch - see the password branch above
-        session.permanent = True
         # get_or_create_user/get_user_db manage their own locking and can
         # start a listener (a live network call) - kept outside the session
         # lock so logging one user in doesn't block everyone else.
         username = dashboard.get_or_create_user(email)
-        dashboard.repo.setUserCookies(username, parsedCookies)
+        if not dashboard.repo.setUserCookies(
+                username, parsedCookies, expectedEpoch=pendingEpoch,
+                reconnect=request.form.get("spotify_reconnect") == "1"):
+            return render_template(
+                "login.html", email=email, next=nextUrl, cookieError=True,
+                error="Spotify is disconnected or changed while checking the cookies. "
+                      "Use your app password, or explicitly choose to reconnect Spotify and try again.")
+        # A login is a user switch - see the password branch above. Only once the
+        # cookies were accepted: a refused reconnect must leave a disconnected,
+        # cookie-only account signed in, since it has no password to return with.
+        session.clear()
+        session.permanent = True
         if username in dashboard.user_databases:
             # Returning user re-logging in (e.g. after their session
             # expired) - restart their listener against the fresh cookies
@@ -322,6 +334,9 @@ def register(app, dashboard):
         if policyError:
             return render_template("register.html", email=email, error=policyError)
 
+        existingUsername = dashboard.repo.getUsernameForEmail(email)
+        pendingEpoch = (dashboard.repo.getSpotifyCollectionState(existingUsername)[0]
+                        if existingUsername else 0)
         parsedCookies = _verifiedCookies(cookies, email)
         if parsedCookies is None:
             return render_template(
@@ -342,12 +357,16 @@ def register(app, dashboard):
         session.clear()   #< registering logs this account in - see /login's password branch
         session.permanent = True
         username = dashboard.get_or_create_user(email)
-        dashboard.repo.setUserCookies(username, parsedCookies)
+        saved = dashboard.repo.setUserCookies(username, parsedCookies, expectedEpoch=pendingEpoch)
+        if not saved and dashboard.repo.getSpotifyCollectionState(username)[0] != pendingEpoch:
+            return render_template("register.html", email=email,
+                                   error="Spotify changed during verification. Please try again.")
         dashboard.repo.setUserPassword(username, generate_password_hash(password))
-        if username in dashboard.user_databases:
-            dashboard._refresh_user_session(username, email)
-        else:
-            dashboard.get_user_db(username, email)
+        if saved:
+            if username in dashboard.user_databases:
+                dashboard._refresh_user_session(username, email)
+            else:
+                dashboard.get_user_db(username, email)
         session["email"] = email
         session["username"] = username
         dashboard.stampSessionVersion(username)
@@ -389,18 +408,23 @@ def register(app, dashboard):
         # There's no old password to check against a forgotten one - proof
         # of identity is the same as everywhere else in this app: valid,
         # matching Spotify cookies for the account's email.
+        pendingEpoch = dashboard.repo.getSpotifyCollectionState(username)[0]
         parsedCookies = _verifiedCookies(cookies, email)
         if parsedCookies is None:
             return render_template(
                 "reset_password.html", email=email,
                 error=COOKIE_OWNERSHIP_ERROR.format(email=email))
 
-        dashboard.repo.setUserCookies(username, parsedCookies)
+        saved = dashboard.repo.setUserCookies(username, parsedCookies, expectedEpoch=pendingEpoch)
+        if not saved and dashboard.repo.getSpotifyCollectionState(username)[0] != pendingEpoch:
+            return render_template("reset_password.html", email=email,
+                                   error="Spotify changed during verification. Please try again.")
         dashboard.repo.setUserPassword(username, generate_password_hash(password))
-        if username in dashboard.user_databases:
-            dashboard._refresh_user_session(username, email)
-        else:
-            dashboard.get_user_db(username, email)
+        if saved:
+            if username in dashboard.user_databases:
+                dashboard._refresh_user_session(username, email)
+            else:
+                dashboard.get_user_db(username, email)
 
         # The point of a reset that isn't just a new password: every session
         # this account has anywhere ends here, including ones on devices this
@@ -586,6 +610,7 @@ def register(app, dashboard):
 
         return render_template(
             "profile.html",
+            spotify_disconnected=dashboard.repo.getSpotifyCollectionState(username)[1],
             #< read AFTER the POST branch above, so a just-saved name is what
             #  the form redisplays rather than the pre-save value
             displayName=dashboard.repo.getDisplayName(username),
@@ -629,8 +654,13 @@ def register(app, dashboard):
             elif not dashboard.repo.usernameExists(target_username):
                 error = "That username does not exist."
             else:
-                result = dashboard.repo.createShareRequest(username, target_username)
-                if result == "accepted":
+                with dashboard._userLock(username):
+                    if not dashboard.sessionIsCurrent(username):
+                        abort(401)
+                    result = dashboard.repo.createShareRequest(username, target_username)
+                if result == "disconnected":
+                    error = "Sharing is disabled for disconnected accounts."
+                elif result == "accepted":
                     success = f"You and {target_username} are now sharing data with each other!"
                 elif result == "requested":
                     queue_email_notification(target_username, EVENT_SHARE_REQUEST, {"requester_username": username})
@@ -743,7 +773,15 @@ def register(app, dashboard):
                 client_secret = request.form.get("client_secret")
                 if client_id and client_secret:
                     try:
-                        db.updateUserSpotifyCredentials(client_id, client_secret, None)
+                        with dashboard._userLock(username):
+                            epoch, disconnected, _ = dashboard.repo.getSpotifyCollectionState(username)
+                            if disconnected or not dashboard.sessionIsCurrent(username):
+                                return _profileRedirect("profileConnectionsPage", PROFILE_FLASH_SPOTIFY,
+                                                        error="Reconnect Spotify before saving Web API credentials.")
+                            if not dashboard.repo.updateUserSpotifyCredentials(
+                                    username, client_id, client_secret, None, collectionEpoch=epoch):
+                                return _profileRedirect("profileConnectionsPage", PROFILE_FLASH_SPOTIFY,
+                                                        error="Spotify was disconnected before credentials were saved.")
                         success = "Spotify Developer credentials saved! Please click 'Authorize with Spotify' to connect your account."
                     except Exception as e:
                         logger.warning("Failed to save Spotify credentials for %s: %s",
@@ -836,6 +874,38 @@ def register(app, dashboard):
     app.add_url_rule("/profile/sign-out-everywhere", "profileSignOutEverywhere",
                      profileSignOutEverywhere, methods=["POST"])
 
+    def profileDisconnectSpotify():
+        # A stale Spotify session is exactly when this control is useful. The
+        # signed application session, not a new Spotify request, authenticates it.
+        email = session.get("email")
+        username = dashboard.repo.getUsernameForEmail(email) if email else None
+        if not username or not dashboard.sessionIsCurrent(username):
+            return redirect(url_for("login"))
+        if request.form.get("confirmed") != "1":
+            return _profileRedirect("profilePage", "spotify-data",
+                                    error="Confirm removal of automatically collected Spotify data first.")
+        try:
+            expectedVersion = session.get(SESSION_VERSION_KEY, 0)
+            expectedEpoch = dashboard.repo.getSpotifyCollectionState(username)[0]
+            db = dashboard._getReadOnlyUserDb(username)
+            version = dashboard.disconnectSpotify(
+                username, email, db, expectedSessionVersion=expectedVersion, expectedEpoch=expectedEpoch)
+            if version is None:
+                return _profileRedirect("profilePage", "spotify-data",
+                                        error="Account or Spotify connection changed. Please try again.")
+            session.pop(SPOTIFY_OAUTH_STATE_SESSION_KEY, None)
+            session.pop(SPOTIFY_OAUTH_STATE_SESSION_KEY + "_epoch", None)
+            session[SESSION_VERSION_KEY] = version
+            return _profileRedirect("profilePage", "spotify-data",
+                                    success="Spotify disconnected. Tracked listening and sharing links were removed.")
+        except Exception as e:
+            logger.warning("Failed to disconnect Spotify for %s: %s", username, parseError(e))
+            return _profileRedirect("profilePage", "spotify-data",
+                                    error="Spotify could not be disconnected. Please try again.")
+
+    app.add_url_rule("/profile/spotify/disconnect", "profileDisconnectSpotify",
+                     profileDisconnectSpotify, methods=["POST"])
+
     def profileDisconnect():
         if not os.environ.get(SPOTIFY_CALLBACK_URL_ENV_VAR):
             abort(404)
@@ -905,6 +975,7 @@ def register(app, dashboard):
         # comment. token_urlsafe output needs no URL-encoding.
         state = secrets.token_urlsafe(SPOTIFY_OAUTH_STATE_NUM_BYTES)
         session[SPOTIFY_OAUTH_STATE_SESSION_KEY] = state
+        session[SPOTIFY_OAUTH_STATE_SESSION_KEY + "_epoch"] = dashboard.repo.getSpotifyCollectionState(username)[0]
 
         query = urlencode({
             "client_id": client_id,
@@ -928,6 +999,7 @@ def register(app, dashboard):
         # pop(): a state value is single-use, so a replayed callback URL
         # is rejected even after a successful exchange.
         expectedState = session.pop(SPOTIFY_OAUTH_STATE_SESSION_KEY, None)
+        expectedEpoch = session.pop(SPOTIFY_OAUTH_STATE_SESSION_KEY + "_epoch", 0)
         if not expectedState or request.args.get("state") != expectedState:
             # Through _profileRedirect like every other failure branch below:
             # this one predates the profile split and still sent the user to
@@ -947,6 +1019,10 @@ def register(app, dashboard):
                 "profileConnectionsPage", PROFILE_FLASH_SPOTIFY,
                 error=f"Spotify authorization failed: {error or 'No authorization code returned'}")
 
+        epoch, disconnected, _ = dashboard.repo.getSpotifyCollectionState(username)
+        if disconnected or epoch != expectedEpoch or not dashboard.sessionIsCurrent(username):
+            return _profileRedirect("profileConnectionsPage", PROFILE_FLASH_SPOTIFY,
+                                    error="Spotify changed since authorization started. Start again.")
         creds = db.getUserSpotifyCredentials() or {}
         client_id = creds.get("client_id")
         client_secret = creds.get("client_secret")
@@ -984,12 +1060,10 @@ def register(app, dashboard):
                     return _profileRedirect(
                         "profileConnectionsPage", PROFILE_FLASH_SPOTIFY,
                         error="Spotify did not return a refresh token - please try authorizing again.")
-                db.updateUserSpotifyCredentials(client_id, client_secret, refresh_token)
-                # A fresh authorization always grants the scope /spotify-authorize
-                # requested - clear any stale "needs reauth" flag immediately
-                # rather than waiting up to WEB_API_POLL_INTERVAL_SECONDS for
-                # the next backfill poll to prove it.
-                db.setSpotifyNeedsReauth(False)
+                if not dashboard.repo.updateUserSpotifyCredentials(
+                        username, client_id, client_secret, refresh_token, collectionEpoch=epoch):
+                    return _profileRedirect("profileConnectionsPage", PROFILE_FLASH_SPOTIFY,
+                                            error="Spotify was disconnected during authorization.")
 
                 # Restart listener thread to pick up the credentials immediately
                 db.startListener()

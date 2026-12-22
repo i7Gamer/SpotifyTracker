@@ -11,7 +11,23 @@
 {% block profileTitle %}Account{% endblock %}
 {% block profileBody %}
 
-{{ profileMacros.flashFallback(['display-name', 'preferences', 'sessions']) }}
+{{ profileMacros.flashFallback(['display-name', 'preferences', 'sessions', 'spotify-data']) }}
+
+<section class="profile-section">
+  <h2 id="spotify-data">Spotify connection and data</h2>
+  {{ profileMacros.flash('spotify-data') }}
+  {% if spotify_disconnected %}
+    <p>Spotify tracking is off. You can <a href="{{ url_for('login') }}">sign in with your app password</a> without starting tracking. To resume, sign in with fresh Spotify cookies and explicitly select Reconnect Spotify.</p>
+  {% else %}
+    <p>Disconnecting stops Spotify tracking and removes saved Spotify credentials, listening collected automatically, cached recaps and milestones, and sharing links from this app. Entries stored only as imports or unclassified listening are not deleted.</p>
+    <p class="profile-hint">An older import merged into a tracked entry can also be removed. Keep a copy of your original export. Existing backups, downloaded copies and historical server logs are not changed. Other signed-in devices are signed out. If you use cookies without a password, your current app session remains available, but a later sign-in needs fresh cookies.</p>
+    <form method="post" action="{{ url_for('profileDisconnectSpotify') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label><input type="checkbox" name="confirmed" value="1" required> I understand that this removes automatically collected listening.</label>
+      <button class="primary-button is-danger" type="submit">Disconnect Spotify and Remove Tracked Data</button>
+    </form>
+  {% endif %}
+</section>
 
 <section class="profile-section">
   <h2 id="display-name">Display Name</h2>

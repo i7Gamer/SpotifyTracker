@@ -286,7 +286,7 @@ class MetadataBackfillMixin:
 
         return _CatalogBatch(attempted, failures, firstFailure)
 
-    def _walkRemainingAlbumTracks(self, albumRaw, headers, stop_event) -> bool:
+    def _walkRemainingAlbumTracks(self, albumRaw, headers, stop_event, *, epoch=None) -> bool:
         """Extend `albumRaw["tracks"]["items"]` with the pages beyond the
         first, in place. Returns whether the list is now COMPLETE.
 
@@ -314,7 +314,9 @@ class MetadataBackfillMixin:
                 return True
             if stop_event.is_set():
                 return False
-            stop_event.wait(SPOTIFY_REQUEST_PACE_SECONDS)   #< paced like every other catalog call
+            if (stop_event.wait(SPOTIFY_REQUEST_PACE_SECONDS) or stop_event.is_set()
+                    or (epoch is not None and not self._spotifyEpochCurrent(epoch))):
+                return False
             try:
                 resp = requests.get(nextUrl, headers=headers,
                                     timeout=SPOTIFY_REQUEST_TIMEOUT_SECONDS)
@@ -344,9 +346,16 @@ class MetadataBackfillMixin:
 
     def startMetadataBackfiller(self) -> None:
         """Start the background thread to fill in missing album metadata."""
-        self._startPeriodicWorker("backfiller_thread", "backfiller_stop_event",
-                                   self._metadataBackfillLoop,
-                                   f"metadata-backfiller-{self.user}", logPrefix="MetadataBackfiller")
+        epoch, disconnected, _ = self.repo.getSpotifyCollectionState(self.user)
+        if disconnected:
+            return
+        self._startPeriodicWorker(
+            "backfiller_thread", "backfiller_stop_event",
+            lambda stop_event: self._metadataBackfillLoop(stop_event, epoch=epoch),
+            f"metadata-backfiller-{self.user}",
+            precondition=lambda: self._spotifyEpochCurrent(epoch),
+            logPrefix="MetadataBackfiller",
+        )
 
     def stopMetadataBackfiller(self) -> None:
         """Signal and wait for the background backfiller thread to stop."""
@@ -459,7 +468,7 @@ class MetadataBackfillMixin:
         self._logCommittedMetadataRepair(source, result)
         return result.repaired if result is not None else 0
 
-    def _backfillTrackIsrcs(self, getAccessToken, stop_event: threading.Event) -> None:
+    def _backfillTrackIsrcs(self, getAccessToken, stop_event: threading.Event, *, epoch=None) -> None:
         """Fill ISRCs and repair fallback tracks from one catalog batch per cycle.
 
         Web-API only, with no cookie-client fallback - and that is a property of
@@ -489,7 +498,9 @@ class MetadataBackfillMixin:
         #< the shutdown check first: a worker being torn down should stop
         #  whether or not this instance has credentials, and it is the one gate
         #  here that is about the process rather than about the data
-        if stop_event.is_set():
+        if epoch is None:
+            epoch = self.repo.getSpotifyCollectionState(self.user)[0]
+        if not self._spotifyEpochCurrent(epoch, stop_event):
             return
 
         # Before the queue read and before the token: a quota wall that lasts
@@ -538,8 +549,11 @@ class MetadataBackfillMixin:
                         break
             if not target_ids:
                 return
+            if not self._spotifyEpochCurrent(epoch, stop_event):
+                return
             access_token = getAccessToken()
-            if not isinstance(access_token, str) or not access_token:
+            if (not isinstance(access_token, str) or not access_token
+                    or not self._spotifyEpochCurrent(epoch, stop_event)):
                 return
 
             headers = {"Authorization": f"Bearer {access_token}"}
@@ -563,9 +577,14 @@ class MetadataBackfillMixin:
             batch = self._spendCatalogBatch("tracks", target_ids, headers,
                                             stop_event, _recordIsrc)
 
-            self.repo.updateTrackIsrcs(isrcByTrackId)
-            self._repairFallbackTrackMetadata(trackMetadata, source="catalog")
-            self.repo.markTracksIsrcAttempted(batch.attempted)
+            with self._spotify_collection_lock:
+                # A normal stop still commits already-completed lookups.
+                # Disconnect changes the epoch and must refuse late writes.
+                if not self._spotifyEpochCurrent(epoch):
+                    return
+                self.repo.updateTrackIsrcs(isrcByTrackId)
+                self._repairFallbackTrackMetadata(trackMetadata, source="catalog")
+                self.repo.markTracksIsrcAttempted(batch.attempted)
 
             if batch.firstFailure is not None:
                 # One line for the batch, not one per track: fifty requests can
@@ -637,12 +656,17 @@ class MetadataBackfillMixin:
                 self.user, mergeSummary["merged"])
 
     def _runAlbumMetadataBatch(self, getAccessToken, hasWebApiCreds: bool,
-                               stop_event: threading.Event) -> bool:
+                               stop_event: threading.Event, *, epoch=None) -> bool:
         """Process one album metadata batch.
 
         Returns False when no album work was claimed; the caller owns the idle
         wait so extraction does not change loop cadence.
         """
+        if epoch is None:
+            epoch = self.repo.getSpotifyCollectionState(self.user)[0]
+        if not self._spotifyEpochCurrent(epoch, stop_event):
+            return False
+
         target_ids = []
         try:
             missing_ids = self.repo.getAlbumsMissingMetadata(limit=self.BACKFILLER_ALBUM_QUEUE_SIZE)
@@ -673,14 +697,19 @@ class MetadataBackfillMixin:
             use_fallback = True
 
             quotaWalled = _dbmod.time.time() < self._catalogBackoffUntil
+            if not self._spotifyEpochCurrent(epoch, stop_event):
+                return False
             access_token = None if quotaWalled else getAccessToken()
-            self._noteTokenHealth(getAccessToken, hasWebApiCreds)
+            with self._spotify_collection_lock:
+                if not self._spotifyEpochCurrent(epoch, stop_event):
+                    return False
+                self._noteTokenHealth(getAccessToken, hasWebApiCreds)
             if isinstance(access_token, str) and access_token:
                 headers = {"Authorization": f"Bearer {access_token}"}
 
                 def onAlbum(album_id, resp, headers=headers):
                     albumRaw = resp.json()
-                    if self._walkRemainingAlbumTracks(albumRaw, headers, stop_event):
+                    if self._walkRemainingAlbumTracks(albumRaw, headers, stop_event, epoch=epoch):
                         fullyWalkedIds.append(album_id)
                     fetched_albums.append(albumRaw)
 
@@ -699,11 +728,11 @@ class MetadataBackfillMixin:
                     "[Backfiller-%s] Failed to refresh access token. Falling back to the cookie client.",
                     self.user)
 
-            if use_fallback:
+            if use_fallback and self._spotifyEpochCurrent(epoch, stop_event):
                 import Database.Spotify
                 sp = Database.Spotify.Spotify()
                 for album_id in target_ids:
-                    if stop_event.is_set():
+                    if not self._spotifyEpochCurrent(epoch, stop_event):
                         break
                     try:
                         album_raw = sp.album(album_id)
@@ -724,46 +753,49 @@ class MetadataBackfillMixin:
                         "[Backfiller-%s] Cookie-client fallback failed to fetch any albums",
                         self.user)
 
-            from Database.utils import convertToDatetime
-            updated_count = 0
-            for album_raw in fetched_albums:
-                album_id = album_raw.get("id")
-                release_date_str = album_raw.get("release_date")
-                total_tracks = album_raw.get("total_tracks", 0)
-                album_name = album_raw.get("name")
+            with self._spotify_collection_lock:
+                if not self._spotifyEpochCurrent(epoch):
+                    return False
+                from Database.utils import convertToDatetime
+                updated_count = 0
+                for album_raw in fetched_albums:
+                    album_id = album_raw.get("id")
+                    release_date_str = album_raw.get("release_date")
+                    total_tracks = album_raw.get("total_tracks", 0)
+                    album_name = album_raw.get("name")
 
-                if release_date_str == "0000-00-00" or not release_date_str:
-                    release_date = 0.0
-                else:
-                    try:
-                        dt = convertToDatetime(release_date_str)
-                        release_date = dt.timestamp() if dt else 0.0
-                    except Exception:
+                    if release_date_str == "0000-00-00" or not release_date_str:
                         release_date = 0.0
+                    else:
+                        try:
+                            dt = convertToDatetime(release_date_str)
+                            release_date = dt.timestamp() if dt else 0.0
+                        except Exception:
+                            release_date = 0.0
 
-                self.repo.updateAlbumMetadata(album_id, release_date, total_tracks,
-                                              name=album_name if album_name else None)
+                    self.repo.updateAlbumMetadata(album_id, release_date, total_tracks,
+                                                  name=album_name if album_name else None)
 
-                tracks_data = album_raw.get("tracks", {}).get("items") or []
-                for track_raw in tracks_data:
-                    track_id = track_raw.get("id") or track_raw.get("track_id")
-                    if not track_id:
-                        continue
-                    track_name = track_raw.get("name")
-                    if track_name:
-                        duration_ms = track_raw.get("duration_ms") or 0
-                        self.repo.updateTrackName(
-                            track_id, track_name,
-                            duration_ms=duration_ms if duration_ms > 0 else None)
-                    repair_artists = self._normalizeBackfillArtists(track_raw.get("artists") or [])
-                    if repair_artists:
-                        self.repo.addMissingTrackArtists(track_id, repair_artists)
+                    tracks_data = album_raw.get("tracks", {}).get("items") or []
+                    for track_raw in tracks_data:
+                        track_id = track_raw.get("id") or track_raw.get("track_id")
+                        if not track_id:
+                            continue
+                        track_name = track_raw.get("name")
+                        if track_name:
+                            duration_ms = track_raw.get("duration_ms") or 0
+                            self.repo.updateTrackName(
+                                track_id, track_name,
+                                duration_ms=duration_ms if duration_ms > 0 else None)
+                        repair_artists = self._normalizeBackfillArtists(track_raw.get("artists") or [])
+                        if repair_artists:
+                            self.repo.addMissingTrackArtists(track_id, repair_artists)
 
-                updated_count += 1
+                    updated_count += 1
 
-            if attempted_ids:
-                self.repo.markAlbumsBackfillAttempted(attempted_ids)
-            self.repo.markAlbumsArtistRepairDone(fullyWalkedIds)
+                if attempted_ids:
+                    self.repo.markAlbumsBackfillAttempted(attempted_ids)
+                self.repo.markAlbumsArtistRepairDone(fullyWalkedIds)
 
             if updated_count > 0:
                 _dbmod.logger.info(
@@ -780,7 +812,7 @@ class MetadataBackfillMixin:
                 _dbmod.logger.warning("[Backfiller-%s] Failed to release %d in-flight album ids: %s",
                                       self.user, len(target_ids), cleanupError)
 
-    def _metadataBackfillLoop(self, stop_event: threading.Event | None = None) -> None:
+    def _metadataBackfillLoop(self, stop_event: threading.Event | None = None, *, epoch=None) -> None:
         """Periodically queries Spotify for missing album release dates and tracks.
 
         `stop_event` is THIS run's private event (see the fresh-event note in
@@ -789,6 +821,12 @@ class MetadataBackfillMixin:
         import random
         if stop_event is None:
             stop_event = self.backfiller_stop_event
+        # No epoch check before the startup delay: startMetadataBackfiller just
+        # made it, the loop condition repeats it after the wait, and a read here
+        # would open this thread's SQLite connection up to minutes early (on
+        # Windows an open connection also locks the database file).
+        if epoch is None:
+            epoch = self.repo.getSpotifyCollectionState(self.user)[0]
         try:
             # 1. Random startup offset to prevent multiple user threads from starting at the same moment
             startup_delay = random.randint(self.BACKFILLER_MIN_START_DELAY, self.BACKFILLER_MAX_START_DELAY)
@@ -797,7 +835,7 @@ class MetadataBackfillMixin:
                 _dbmod.logger.info("[Backfiller-%s] Stopped during startup delay", self.user)
                 return
 
-            while not stop_event.is_set():
+            while self._spotifyEpochCurrent(epoch, stop_event):
                 try:
                     if not self.repo.isSpotifyApiBackfillEnabled():
                         if stop_event.wait(self.BACKFILLER_IDLE_WAIT_SECONDS):
@@ -819,7 +857,7 @@ class MetadataBackfillMixin:
                                           and creds.get("refresh_token"))
 
                     def mintAccessToken():
-                        if not hasWebApiCreds:
+                        if not hasWebApiCreds or not self._spotifyEpochCurrent(epoch, stop_event):
                             return None
                         from Database.Listeners.spotifyListener import _refresh_spotify_access_token
                         return _refresh_spotify_access_token(
@@ -836,8 +874,14 @@ class MetadataBackfillMixin:
                     # meant the ISRC backfill silently stopped the moment album
                     # metadata was complete - which is the steady state. That
                     # ordering is also why it swallows its own failures.
-                    self._backfillTrackIsrcs(getAccessToken, stop_event)
+                    self._backfillTrackIsrcs(getAccessToken, stop_event, epoch=epoch)
 
+                    # Outside the collection lock: the matcher walks the whole
+                    # shared catalog and writes nothing of this account's, while
+                    # now-playing polls and the listener's callbacks would wait
+                    # behind it for as long as it runs.
+                    if not self._spotifyEpochCurrent(epoch, stop_event):
+                        break
                     self._runTrackMergeIfDue()
 
                     #< here AND after the album branch's own use below, because
@@ -845,10 +889,13 @@ class MetadataBackfillMixin:
                     #  (this one has work in the steady state; the album queue
                     #  drains) - the token object remembers it was counted, so a
                     #  cycle is counted once either way
-                    self._noteTokenHealth(getAccessToken, hasWebApiCreds)
+                    with self._spotify_collection_lock:
+                        if not self._spotifyEpochCurrent(epoch, stop_event):
+                            break
+                        self._noteTokenHealth(getAccessToken, hasWebApiCreds)
 
                     if not self._runAlbumMetadataBatch(
-                            getAccessToken, hasWebApiCreds, stop_event):
+                            getAccessToken, hasWebApiCreds, stop_event, epoch=epoch):
                         if stop_event.wait(self.BACKFILLER_IDLE_WAIT_SECONDS):
                             break
                         continue

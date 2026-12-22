@@ -572,11 +572,16 @@ class Spotify:
         play's duration during retries. Keep the event with placeholder metadata;
         a later successful lookup can repair it through upsertTrack.
         """
+        manager = getattr(self, "lastPlayedManager", None)
+        if manager is not None and not manager.run:
+            return
         try:
             track = self.track(trackUri)
         except Exception as error:  # noqa: BLE001 - preserve the observed play when metadata is unavailable
             logger.warning("Could not describe finished track %s; recording fallback metadata: %s", trackUri, error)
             track = fallbackTrackRecord(normalizeSpotifyId(trackUri))
+        if manager is not None and not manager.run:
+            return
         self.recentlyPlayed.append({
             "track": track,
             "played_at": playedAt,

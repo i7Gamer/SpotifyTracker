@@ -22,10 +22,11 @@ from Database.database import Database
 class TestReconnectBackoff(unittest.TestCase):
     def _makeTestDb(self):
         """Create a Database instance with mocked repository and file operations."""
-        with patch('Database.database.Repository'), \
+        with patch('Database.database.Repository') as repoCtor, \
              patch('Database.database.AutoImporter'), \
              patch('Database.database.Path.exists', return_value=False), \
              patch.dict(os.environ, {}, clear=False):
+            repoCtor.return_value.getSpotifyCollectionState.return_value = (0, False, 0.0)
             db = Database(user="TestUser", email="test@example.com")
         self.addCleanup(db.stop)
         return db
@@ -218,10 +219,11 @@ class TestReconnectShutdownGate(unittest.TestCase):
     reconnection as soon as stop/shutdown is requested."""
 
     def _makeTestDb(self):
-        with patch('Database.database.Repository'), \
+        with patch('Database.database.Repository') as repoCtor, \
              patch('Database.database.AutoImporter'), \
              patch('Database.database.Path.exists', return_value=False), \
              patch.dict(os.environ, {}, clear=False):
+            repoCtor.return_value.getSpotifyCollectionState.return_value = (0, False, 0.0)
             db = Database(user="TestUser", email="test@example.com")
         self.addCleanup(db.stop)
         return db
@@ -298,10 +300,11 @@ class TestReconnectLogVolume(unittest.TestCase):
     or failed, still speaks up."""
 
     def _makeTestDb(self):
-        with patch('Database.database.Repository'), \
+        with patch('Database.database.Repository') as repoCtor, \
              patch('Database.database.AutoImporter'), \
              patch('Database.database.Path.exists', return_value=False), \
              patch.dict(os.environ, {}, clear=False):
+            repoCtor.return_value.getSpotifyCollectionState.return_value = (0, False, 0.0)
             db = Database(user="TestUser", email="test@example.com")
         self.addCleanup(db.stop)
         return db

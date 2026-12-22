@@ -227,9 +227,14 @@ def register(app, dashboard):
         # below: two requests at cap-1 both read cap-1 and both insert, and the
         # create button is never disabled, so a double-click was enough. The
         # cap VALUE stays here - it is this route's policy, not the schema's.
-        created = dashboard.repo.createShareLinkIfUnderCap(
-            username, Repository.SHARE_LINK_KIND_WRAPPED, linkYear, expiresInSeconds,
-            SHARE_LINK_MAX_PER_BUCKET)
+        with dashboard._userLock(username):
+            if not dashboard.sessionIsCurrent(username):
+                abort(401)
+            if dashboard.repo.getSpotifyCollectionState(username)[1]:
+                return jsonify(error="Sharing is disabled while Spotify is disconnected."), 403
+            created = dashboard.repo.createShareLinkIfUnderCap(
+                username, Repository.SHARE_LINK_KIND_WRAPPED, linkYear, expiresInSeconds,
+                SHARE_LINK_MAX_PER_BUCKET)
         if created is None:
             bucketLabel = "all-years" if linkYear is None else str(linkYear)
             errorMessage = (
@@ -361,7 +366,12 @@ def register(app, dashboard):
             shareLinkExpiryChoices=SHARE_LINK_EXPIRY_CHOICES,
             shareLinkMaxPerBucket=SHARE_LINK_MAX_PER_BUCKET,
         )))
+        # Refuse a token revoked while this response was being rendered, and
+        # do not let a shared page survive revocation in an HTTP cache.
+        if dashboard.repo.getShareLink(token) is None:
+            abort(404)
         resp.headers["X-Robots-Tag"] = "noindex"
+        resp.headers["Cache-Control"] = "no-store"
         return resp
     app.add_url_rule("/shared/<token>", "sharedWrappedPage", sharedWrappedPage, methods=["GET"])
 

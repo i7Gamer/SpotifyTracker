@@ -898,17 +898,30 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
         user key when the caller supplied one, else the email as before."""
         return self.user or self.email
 
+    def _spotifyRequestAllowed(self) -> bool:
+        """Check the current listener lease without holding a lock across I/O."""
+        event = getattr(self, "_stop_event", None)
+        if event is not None and event.is_set():
+            return False
+        return self._spotifyCollectionCurrent()
+
+    def _spotifyCollectionCurrent(self) -> bool:
+        gate = getattr(self, "_collectionRequestAllowed", None)
+        return gate is None or bool(gate())
+
     def isLoggedIn(self) -> bool:
         # A contaminated session is technically logged in - as the WRONG
         # account. Reporting False routes the user back through the login
         # flow, whose cookie verification requires the matching account.
-        if self.contaminationDetected:
+        if self.contaminationDetected or not self._spotifyRequestAllowed():
             return False
         if not self.sp.isLoggedIn():
             return False   #< the client's own cookie-level verdict
         try:
+            if not self._spotifyRequestAllowed():
+                return False
             self.sp.current_user()   #< any answer at all proves the session works
-            return True   #< the session answered for itself
+            return self._spotifyRequestAllowed()   #< the session answered for itself
         except SpotifyLocallyRateLimitedError as e:
             # Our own open window, not a verdict on these cookies - see
             # _validateCurrentUser. Same answer as the transient branch below
@@ -1032,7 +1045,11 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
             return self._last_user_validation_result
 
         try:
+            if not self._spotifyRequestAllowed():
+                return False
             current_user = self.sp.current_user()
+            if not self._spotifyRequestAllowed():
+                return False
             current_user_id = current_user.get("id")
             if not self._authenticated_user_id:
                 # No baseline: __init__'s own identity check raised and the
@@ -1446,8 +1463,12 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
         stale and handed off to `onStale` for reconnection - the caller should
         stop this listener, since a new one now owns tracking. Raises an exception
         if an auth error is detected so startListener can handle it immediately."""
+        if not self._spotifyRequestAllowed():
+            return False
         # Validate session identity to detect cross-user contamination
         if not self._validateCurrentUser():
+            if not self._spotifyRequestAllowed():
+                return False
             logger.error("Listener session validation failed - triggering reconnection")
             if onStale is not None:
                 try:
@@ -1456,6 +1477,8 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
                     logger.error("Reconnect attempt failed: %s", parseError(e))
             return False
 
+        if not self._spotifyRequestAllowed():
+            return False
         try:
             recentlyPlayed = self.sp.current_user_recently_played()
         except Exception as e:
@@ -1619,7 +1642,7 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
                     self._stop_event.wait(30)
 
     def _checkWebApiBackfill(self, callback, onWebApiSnapshot=None) -> None:
-        if not self.get_credentials:
+        if not self.get_credentials or not self._spotifyRequestAllowed():
             return
         if self.get_backfill_enabled is not None and not self.get_backfill_enabled():
             return
@@ -1639,8 +1662,12 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
 
             if _flaskDebugEnabled():
                 logger.info("Running Spotify Web API recently-played backfill check... (user %s)", self.logUser)
+            if not self._spotifyRequestAllowed():
+                return
             access_token = _refresh_spotify_access_token(
                 creds["client_id"], creds["client_secret"], creds["refresh_token"], logUser=self.logUser)
+            if not self._spotifyRequestAllowed():
+                return
             if access_token is REFRESH_TOKEN_REVOKED:
                 # Straight to the flag, no SCOPE_ERROR_CONFIRM_THRESHOLD: that
                 # streak exists for a 403 Spotify has been seen to answer by
@@ -1658,7 +1685,11 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
 
             # Validate that the access token belongs to the authenticated user,
             # not a different Spotify account (prevents cross-user contamination)
+            if not self._spotifyRequestAllowed():
+                return
             web_api_user = _get_current_user_from_web_api(access_token, logUser=self.logUser)
+            if not self._spotifyRequestAllowed():
+                return
             if not web_api_user:
                 logger.warning("Could not validate Web API user, skipping backfill for user %s.", self.logUser)
                 return
@@ -1721,7 +1752,13 @@ class Listener:  #< one user's live playback watcher: cookie session + Web API b
                 # would otherwise ask the bot-protected consumer endpoint.
                 self._recordExternalIdentityCheck(now)
 
+            if not self._spotifyRequestAllowed():
+                return
             items = _fetch_recently_played_from_web_api(access_token, logUser=self.logUser)
+            # A normal shutdown can keep the already completed page. Privacy
+            # disconnect or replacing the listener revokes the lease itself.
+            if not self._spotifyCollectionCurrent():
+                return
 
             if items is _SCOPE_ERROR:
                 self._consecutiveScopeErrors += 1

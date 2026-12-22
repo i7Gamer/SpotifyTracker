@@ -249,7 +249,13 @@ class ImportMixin:
         # durably committed, so it has no part in this transaction.
         try:
             conn = self._beginMetadataWrite()
-            impact = self.repo.upsertTrack(track, created_reason=created_reason)
+            # The catalog is shared; keep account attribution on the play, not the track.
+            catalogReason = created_reason
+            for stem in ("listener_play", "web_api_backfill_play"):
+                if created_reason == f"{stem} (user: {self.user})":
+                    catalogReason = stem
+                    break
+            impact = self.repo.upsertTrack(track, created_reason=catalogReason)
             # Classify against the current threshold + the track's duration (percent
             # mode needs it); a sub-threshold event now lands as is_skip=1 in plays
             # rather than in a separate table.
@@ -279,8 +285,7 @@ class ImportMixin:
             backfillPage.claim(matched, entry["playedAt"])
             if flaskDebugEnabled():
                 _dbmod.logger.info(
-                    "Skipping backfilled play for track %s (%s): a confirmed recording already exists "
-                    "for played_at=%s", entry["id"], track.get("name", "unknown"), entry["playedAt"])
+                    "Skipping backfilled play: a confirmed recording already exists.")
         self._logCommittedMetadataRepair("live", repairResult)
         try:
             self.updatePlaylists(entry.get("playedFrom"))
@@ -294,8 +299,6 @@ class ImportMixin:
     def appendTrackData(self, timestamp, track, timePlayed, context=None, source="listener",
                         *, backfillPage: BackfillPage | None = None):
         formatted_track = _dbmod.Client.formatTrack(track, timestamp, timePlayed, context=context)
-        track_id = track.get("id", "unknown")
-        track_name = track.get("name", "unknown")
         kwargs = {}
         if source == self.WEB_API_BACKFILL_SOURCE:
             # Page claims never enter Listener. A direct API insert still gets
@@ -306,8 +309,7 @@ class ImportMixin:
         was_inserted = self.appendMetadata(formatted_track, created_reason=created_reason, **kwargs)
         if was_inserted:
             _dbmod.logger.info(
-                "Recording play for user %s: track=%s (%s), timestamp=%s, duration=%dms, source=%s",
-                self.user, track_id, track_name, timestamp, timePlayed, source
+                "Recorded a play from %s", source
             )
         return was_inserted
 
@@ -431,6 +433,8 @@ class ImportMixin:
             start=1,
         ):
             entry, track = self._splitEntryAndTrack(meta)
+            #< read by _planOverwriteCoverage's conflicting-duration check
+            entry["syntheticStart"] = exportType == "musicoletPremium"
             stagedTracks[track["id"]] = track
             stagedPlays.append(entry)
             if deferCommit:
@@ -1459,7 +1463,10 @@ class ImportMixin:
                 # Exact-key duplicates with different elapsed time cannot be
                 # reconciled safely in file order. Decide before deleting or
                 # updating any play; a later duplicate cannot shorten it.
-                if elapsedByKey.setdefault((trackId, start), elapsed) != elapsed:
+                # Not for Musicolet's synthetic starts: every CSV row restarts
+                # the same clock, so two copies of one song (album and single)
+                # share keys without describing one listen twice.
+                if not entry.get("syntheticStart") and elapsedByKey.setdefault((trackId, start), elapsed) != elapsed:
                     raise ConflictingImportDurationError("One Track ID and normalized start have conflicting elapsed times")
                 timing = _ImportMatchTiming(start, elapsed, catalogMsByTrack.get(trackId), bool(entry.get("isSkip")))
                 end = timing.end
