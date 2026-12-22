@@ -287,7 +287,7 @@ class DashboardCardsTestCase(_DashboardHelpers, AppTestCase):
         body = resp.data
         self.assertIn(b"Insights", body)
         self.assertIn(b">Charts</a>", body)
-        self.assertIn(b">Wrapped</a>", body)
+        self.assertIn(b">Year in Review</a>", body)
         self.assertIn(b"nav-account-dropdown", body)
         self.assertIn(b">Profile</a>", body)
         self.assertIn(b">Import &amp; Export</a>", body)

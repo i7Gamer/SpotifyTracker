@@ -56,7 +56,7 @@ if (typeof document !== 'undefined') {
   var byId = function (id) { return document.getElementById(id); };
 
   //< everything after the year in the title the server already rendered
-  //  ("{{ year }} Wrapped - SpotifyTracker" - templates/wrapped.html's title
+  //  ("{{ year }} Year in Review - SpotifyTracker" - templates/wrapped.html's title
   //  block), derived rather than hardcoding "SpotifyTracker" a second time so
   //  a renamed base title (layout.html) still matches
   var WRAPPED_TITLE_SUFFIX = document.title.replace(/^\d+/, '');
@@ -160,7 +160,7 @@ if (typeof document !== 'undefined') {
 
     ctx.fillStyle = accentColor;
     ctx.font = 'bold 24px sans-serif';
-    ctx.fillText(btn.dataset.year + ' WRAPPED', 300, 120);
+    ctx.fillText(btn.dataset.year + ' YEAR IN REVIEW', 300, 120);
 
     ctx.fillStyle = '#888888';
     ctx.font = '16px sans-serif';
@@ -220,7 +220,7 @@ if (typeof document !== 'undefined') {
     ctx.fillText('Generated via SpotifyTracker', 300, 860);
 
     var link = document.createElement('a');
-    link.download = btn.dataset.user + '_' + btn.dataset.year + '_wrapped_summary.png';
+    link.download = btn.dataset.user + '_' + btn.dataset.year + '_year_in_review_summary.png';
     link.href = canvas.toDataURL('image/png');
     link.click();
   };
@@ -451,7 +451,7 @@ if (typeof document !== 'undefined') {
   // _wrapped_year_field.html), so neither reaches the listener above, which is
   // deliberately scoped to the main results swap only. The field, not the h1
   // text: its value IS the plain year, with nothing to parse back out of
-  // "Your 2025 Wrapped" / "{name}'s 2025 Wrapped".
+  // "Your 2025 Year in Review" / "{name}'s 2025 Year in Review".
   document.body.addEventListener('htmx:afterSwap', function (evt) {
     if (evt.target.id !== 'wrappedYearField') return;
     document.title = evt.target.value + WRAPPED_TITLE_SUFFIX;

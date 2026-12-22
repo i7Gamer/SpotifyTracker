@@ -85,13 +85,23 @@ class ShareLinkRoutesTestCase(AppTestCase):
 
 
 class TestCreateShareLink(ShareLinkRoutesTestCase):
+    def test_year_in_review_canonical_share_post(self):
+        client = self._loginAs("alice", "alice@example.com")
+
+        resp = client.post("/year-in-review/share-links/2026", data={"expiry": "never"})
+
+        self.assertEqual(resp.status_code, 302)
+        self.assertIn("/year-in-review", resp.headers["Location"])
+        [link] = self.dash.repo.getShareLinksForUser("alice")
+        self.assertEqual(link["year"], 2026)
+
     def test_creates_a_link_and_redirects_with_success(self):
         client = self._loginAs("alice", "alice@example.com")
 
         resp = client.post("/wrapped/share-links/2026", data={"expiry": "never"})
 
         self.assertEqual(resp.status_code, 302)
-        self.assertIn("/wrapped", resp.headers["Location"])
+        self.assertIn("/year-in-review", resp.headers["Location"])
         self.assertIn("openShareModal=1", resp.headers["Location"])
         links = self.dash.repo.getShareLinksForUser("alice")
         self.assertEqual(len(links), 1)
@@ -166,8 +176,8 @@ class TestCreateShareLink(ShareLinkRoutesTestCase):
 
         self.assertEqual(resp.status_code, 200)
         html = resp.get_json()["html"]
-        self.assertIn(f"/wrapped/share-links/{displayYear}", html)
-        self.assertIn(f"your {displayYear} Wrapped", html)
+        self.assertIn(f"/year-in-review/share-links/{displayYear}", html)
+        self.assertIn(f"your {displayYear} Year in Review", html)
         self.assertIn(f'name="year" value="{displayYear}"', html)
         self.assertNotIn("9999", html)
         links = self.dash.repo.getShareLinksForUser("alice")
@@ -235,10 +245,10 @@ class TestCreateShareLink(ShareLinkRoutesTestCase):
 
         self.assertEqual(resp.status_code, 200)
         html = resp.get_json()["html"]
-        self.assertIn("/wrapped/share-links/2025", html)
-        self.assertIn("your 2025 Wrapped", html)
+        self.assertIn("/year-in-review/share-links/2025", html)
+        self.assertIn("your 2025 Year in Review", html)
         self.assertIn('name="year" value="2025"', html)
-        self.assertNotIn("2026 Wrapped", html)
+        self.assertNotIn("2026 Year in Review", html)
         self.assertIsNone(self.dash.repo.getShareLinksForUser("alice")[0]["year"])
 
     def test_missing_expiry_field_still_defaults_to_never(self):
@@ -403,7 +413,7 @@ class TestRevokeShareLink(ShareLinkRoutesTestCase):
         self.assertEqual(resp.status_code, 302)
         #< back to the panel that owns them now, not the profile page they
         #  used to be listed on
-        self.assertIn("/wrapped", resp.headers["Location"])
+        self.assertIn("/year-in-review", resp.headers["Location"])
         self.assertIsNone(self.dash.repo.getShareLink(token))
 
     def test_non_owner_cannot_revoke(self):
@@ -616,7 +626,7 @@ class TestProfileNoLongerListsShareLinks(ShareLinkRoutesTestCase):
 
         body = client.get("/profile").data.decode()
 
-        self.assertNotIn("Wrapped Share Links", body)
+        self.assertNotIn("Year in Review Share Links", body)
         self.assertNotIn(token, body)
 
     def test_ajax_revoke_without_a_year_is_rejected_before_it_deletes(self):
@@ -657,7 +667,7 @@ class TestProfileNoLongerListsShareLinks(ShareLinkRoutesTestCase):
         resp = client.post(f"/profile/share-links/{linkId}")
 
         self.assertEqual(resp.status_code, 302)
-        self.assertIn("/wrapped", resp.headers["Location"])
+        self.assertIn("/year-in-review", resp.headers["Location"])
         self.assertNotIn("/profile", resp.headers["Location"])
 
 
@@ -737,8 +747,8 @@ class TestPublicSharedWrappedPage(PublicSharedWrappedTestCase):
         resp = self._getShared(token)
         body = resp.data.decode()
 
-        self.assertIn("<h1>alice&#39;s 2026 Wrapped</h1>", body)
-        self.assertNotIn("Your 2026 Wrapped", body)
+        self.assertIn("<h1>alice&#39;s 2026 Year in Review</h1>", body)
+        self.assertNotIn("Your 2026 Year in Review", body)
 
     def test_hero_subtitle_uses_the_owners_username(self):
         token = self._createLink()
@@ -773,7 +783,7 @@ class TestPublicSharedWrappedPage(PublicSharedWrappedTestCase):
         resp = self._getShared(token, db=db)
 
         self.assertEqual(resp.status_code, 200)
-        self.assertIn(b"2026 Wrapped", resp.data)   #< the current-year fallback
+        self.assertIn(b"2026 Year in Review", resp.data)   #< the current-year fallback
 
     def test_track_card_you_played_line_uses_the_owners_username(self):
         token = self._createLink()
@@ -828,7 +838,7 @@ class TestPublicSharedWrappedPage(PublicSharedWrappedTestCase):
         body = self._getShared(token).data.decode()
 
         self.assertIn(f'hx-get="/shared/{token}"', body)
-        self.assertIn("alice&#39;s 2026 Wrapped", body)
+        self.assertIn("alice&#39;s 2026 Year in Review", body)
 
     def test_genre_locked_progress_uses_the_owners_username(self):
         token = self._createLink()
@@ -1028,7 +1038,7 @@ class TestPublicSharedWrappedPage(PublicSharedWrappedTestCase):
 
         resp = self._getShared(token)
 
-        self.assertNotIn(b"Share this Wrapped", resp.data)
+        self.assertNotIn(b"Share this Year in Review", resp.data)
 
     def test_repeated_valid_visits_are_not_rate_limited(self):
         token = self._createLink()
@@ -1059,7 +1069,7 @@ class TestPublicSharedWrappedPageMultiYear(PublicSharedWrappedTestCase):
         resp = self._getShared(token, db=db)
         body = resp.data.decode()
 
-        self.assertIn("alice&#39;s 2026 Wrapped", body)   #< now() is frozen at 2026-07-11 in setUp
+        self.assertIn("alice&#39;s 2026 Year in Review", body)   #< now() is frozen at 2026-07-11 in setUp
 
     def test_year_query_param_switches_the_shown_year(self):
         token = self._createLink(year=None)
@@ -1069,7 +1079,7 @@ class TestPublicSharedWrappedPageMultiYear(PublicSharedWrappedTestCase):
         resp = self._getShared(f"{token}?year=2024", db=db)
         body = resp.data.decode()
 
-        self.assertIn("alice&#39;s 2024 Wrapped", body)
+        self.assertIn("alice&#39;s 2024 Year in Review", body)
 
     def test_year_query_param_outside_available_range_falls_back_to_default(self):
         token = self._createLink(year=None)
@@ -1079,7 +1089,7 @@ class TestPublicSharedWrappedPageMultiYear(PublicSharedWrappedTestCase):
         resp = self._getShared(f"{token}?year=1999", db=db)
         body = resp.data.decode()
 
-        self.assertIn("alice&#39;s 2026 Wrapped", body)
+        self.assertIn("alice&#39;s 2026 Year in Review", body)
 
     def test_year_badges_visible_for_a_multi_year_link(self):
         token = self._createLink(year=None)
@@ -1103,7 +1113,7 @@ class TestPublicSharedWrappedPageMultiYear(PublicSharedWrappedTestCase):
         resp = self._getShared(f"{token}?year=2026", db=db)
         body = resp.data.decode()
 
-        self.assertIn("alice&#39;s 2025 Wrapped", body)
+        self.assertIn("alice&#39;s 2025 Year in Review", body)
         self.assertNotIn('class="wrapped-year-badges"', body)
 
 
@@ -1227,7 +1237,7 @@ class TestSharedWrappedPageSwap(PublicSharedWrappedTestCase):
         body = self._getSharedSwap(token).get_data(as_text=True)
 
         self.assertNotIn("shareLinkPanelBody", body)
-        self.assertNotIn("Share this Wrapped", body)
+        self.assertNotIn("Share this Year in Review", body)
 
 
 class TestShareLinkPanelOnWrappedPage(ShareLinkRoutesTestCase):
@@ -1240,8 +1250,8 @@ class TestShareLinkPanelOnWrappedPage(ShareLinkRoutesTestCase):
         resp = client.get("/wrapped?year=2026")
         body = resp.data.decode()
 
-        self.assertIn("Share this Wrapped", body)
-        self.assertIn('action="/wrapped/share-links/2026"', body)
+        self.assertIn("Share this Year in Review", body)
+        self.assertIn('action="/year-in-review/share-links/2026"', body)
         self.assertNotIn("Revoke", body)
 
     def test_shows_existing_link_and_revoke_when_one_exists_for_the_year(self):
@@ -1310,7 +1320,7 @@ class TestShareLinkPanelOnWrappedPage(ShareLinkRoutesTestCase):
 
         resp = client.get("/wrapped?year=2026")
 
-        self.assertNotIn(b"Share this Wrapped", resp.data)
+        self.assertNotIn(b"Share this Year in Review", resp.data)
         self.assertNotIn(b'id="shareWrappedBtn"', resp.data)
 
     def test_share_button_sits_next_to_the_export_button(self):

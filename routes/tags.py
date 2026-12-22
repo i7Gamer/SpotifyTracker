@@ -243,8 +243,8 @@ def register(app, dashboard):
             ctx = dashboard._buildWrappedContext(db, year, groupBy="week", limit=WRAPPED_TOP_SONGS_EXPORT_LIMIT, sortBy="plays",
                                                   includeGenres=False)
             tracks = ctx["topSongs"]
-            filename = f"wrapped_top100_{year}.{fmt}"
-            title = f"Wrapped {year} Top 100"
+            filename = f"year_in_review_top100_{year}.{fmt}"
+            title = f"{year} Year in Review: Top 100"
         else:
             if not dashboard.repo.isTagsEnabled():
                 abort(404)

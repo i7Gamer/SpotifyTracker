@@ -99,7 +99,7 @@ function loadWrapped(options) {
   };
   global.document = {
     documentElement: { className: options.theme || 'theme-rose' },
-    title: options.title || '2026 Wrapped - SpotifyTracker',
+    title: options.title || '2026 Year in Review - SpotifyTracker',
     addEventListener(type, fn) { calls.docListeners[type] = fn; },
     //< multiple listeners for one event type, like the real DOM allows -
     //  wrapped.js registers more than one htmx listener per event, and a
@@ -306,28 +306,28 @@ run('an out-of-band region swapping does not redraw the chart again', () => {
 // attribute of anything settle will touch).
 
 run('a year switch updates document.title, keeping the server\'s suffix', () => {
-  const page = loadWrapped({ title: '2026 Wrapped - SpotifyTracker' });
+  const page = loadWrapped({ title: '2026 Year in Review - SpotifyTracker' });
 
   fireBody(page, 'htmx:afterSwap', { target: { id: 'wrappedYearField', value: '2025' } });
 
-  assert.strictEqual(global.document.title, '2025 Wrapped - SpotifyTracker');
+  assert.strictEqual(global.document.title, '2025 Year in Review - SpotifyTracker');
 });
 
 run('a self-hosted rename of the base title still tracks, nothing hardcoded', () => {
-  const page = loadWrapped({ title: '2026 Wrapped - My Own Instance' });
+  const page = loadWrapped({ title: '2026 Year in Review - My Own Instance' });
 
   fireBody(page, 'htmx:afterSwap', { target: { id: 'wrappedYearField', value: '2019' } });
 
-  assert.strictEqual(global.document.title, '2019 Wrapped - My Own Instance');
+  assert.strictEqual(global.document.title, '2019 Year in Review - My Own Instance');
 });
 
 run('the main results swap does not touch the title - it never carries the year field', () => {
-  const page = loadWrapped({ title: '2026 Wrapped - SpotifyTracker' });
+  const page = loadWrapped({ title: '2026 Year in Review - SpotifyTracker' });
 
   fireBody(page, 'htmx:afterSwap', { target: { id: 'wrappedResults' } });
   fireBody(page, 'htmx:afterSettle', { target: { id: 'wrappedResults' } });
 
-  assert.strictEqual(global.document.title, '2026 Wrapped - SpotifyTracker');
+  assert.strictEqual(global.document.title, '2026 Year in Review - SpotifyTracker');
 });
 
 run('the wrapped form prunes its empty params, and nothing else does', () => {
@@ -402,7 +402,7 @@ run('the export downloads a PNG named for the user and year', () => {
   const page = exportSetup('theme-rose');
 
   assert.strictEqual(page.downloads.length, 1);
-  assert.strictEqual(page.downloads[0].name, 'timo_2026_wrapped_summary.png');
+  assert.strictEqual(page.downloads[0].name, 'timo_2026_year_in_review_summary.png');
   assert.ok(page.downloads[0].href.startsWith('data:image/png'), page.downloads[0].href);
 });
 
@@ -425,7 +425,7 @@ run('an unknown theme falls back to the default rather than drawing nothing', ()
   const page = exportSetup('theme-does-not-exist');
 
   assert.ok(page.canvas.gradient.includes('#3c0b1f'));
-  assert.ok(page.canvas.texts.includes('2026 WRAPPED'));
+  assert.ok(page.canvas.texts.includes('2026 YEAR IN REVIEW'));
 });
 
 // The playlist download that used to be tested here is the shared

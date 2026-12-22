@@ -342,6 +342,37 @@ class TestBuildTimeSeriesHourAcrossDST(unittest.TestCase):
         twoAmBucket = result[labels.index("2026-10-25 02:00")]
         self.assertEqual(twoAmBucket["plays"], 2, "both real hours must land in the one bucket")
 
+    def test_quarter_hour_transition_keeps_the_partial_hour_and_its_plays(self):
+        # 02:45 jumps to 03:45. Both 02 and 03 therefore exist.
+        zone = ZoneInfo("Pacific/Chatham")
+        start = datetime.datetime(2026, 9, 27, tzinfo=zone)
+        end = start + datetime.timedelta(days=1)
+        play = datetime.datetime(2026, 9, 26, 14, tzinfo=_UTC)
+        self.assertEqual(play.astimezone(zone).strftime("%H:%M"), "03:45")
+        result = buildTimeSeries([_row(play.timestamp(), plays=3)], zone, "hour", start, end)
+        self.assertEqual([b["label"] for b in result],
+                         [f"2026-09-27 {h:02d}:00" for h in range(24)])
+        self.assertEqual(result[3]["plays"], 3)
+
+    def test_half_hour_jump_does_not_drop_the_last_play_in_an_unbounded_chart(self):
+        zone = ZoneInfo("Australia/Lord_Howe")
+        first = datetime.datetime(2026, 10, 4, 1, 45, tzinfo=zone)
+        last = datetime.datetime(2026, 10, 4, 3, 0, tzinfo=zone)
+        result = buildTimeSeries([_row(first.timestamp()), _row(last.timestamp())], zone, "hour")
+        self.assertEqual([(b["label"], b["plays"]) for b in result],
+                         [("2026-10-04 01:00", 1), ("2026-10-04 02:00", 0), ("2026-10-04 03:00", 1)])
+
+    def test_both_local_hours_survive_a_short_interval_that_crosses_a_fold(self):
+        # In Chatham's autumn change, 03:45 winds back to 02:45.
+        zone = ZoneInfo("Pacific/Chatham")
+        a = datetime.datetime(2026, 4, 4, 13, 45, tzinfo=_UTC)
+        b = datetime.datetime(2026, 4, 4, 14, 0, tzinfo=_UTC)
+        self.assertEqual([x.astimezone(zone).strftime("%H:%M") for x in (a, b)], ["03:30", "02:45"])
+        result = buildTimeSeries([_row(a.timestamp(), plays=2), _row(b.timestamp(), plays=3)],
+                                 zone, "hour")
+        self.assertEqual([(bar["label"], bar["plays"]) for bar in result],
+                         [("2026-04-05 02:00", 3), ("2026-04-05 03:00", 2)])
+
     def test_the_day_groupby_is_untouched_by_the_dst_walk_fix(self):
         """Control: "day" buckets by calendar date (dateToString/startOfDay),
         a code path this fix does not touch - must keep emitting exactly one

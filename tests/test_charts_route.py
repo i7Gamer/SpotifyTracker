@@ -185,13 +185,27 @@ class TestChartsRoute(AppTestCase):
 
     def test_time_series_range_is_embedded_for_click_through(self):
         dash = self._makeApp()
-        db = self._makeDb()   #< default label "2026-07-01", default groupBy "day"
+        db = self._makeDb()   #< default label "2026-07-01", within this range
 
-        resp = self._getData(dash, db)
+        resp = self._getData(dash, db, "?interval=custom&startDate=2026-07-01&endDate=2026-07-02")
 
         first = chartData(resp)["timeSeries"][0]
         self.assertEqual(first["rangeStart"], "2026-07-01")
         self.assertEqual(first["rangeEnd"], "2026-07-01")
+
+    def test_partial_month_bars_link_only_to_the_selected_dates(self):
+        dash = self._makeApp()
+        db = self._makeDb()
+        db.getListeningTimeSeries.return_value = [
+            {"label": month, "totalTimeListened": 1000, "plays": 1}
+            for month in ("2026-01", "2026-02", "2026-03")
+        ]
+        resp = self._getData(dash, db,
+                             "?interval=custom&startDate=2026-01-29&endDate=2026-03-04&groupBy=month")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([(bar["rangeStart"], bar["rangeEnd"]) for bar in chartData(resp)["timeSeries"]],
+                         [("2026-01-29", "2026-01-31"), ("2026-02-01", "2026-02-28"),
+                          ("2026-03-01", "2026-03-04")])
 
     def test_single_day_view_hourly_buckets_get_no_range(self):
         """chartsPage() switches to hourly buckets for a single-day interval
