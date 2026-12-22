@@ -1,7 +1,9 @@
 """Synthetic disconnect route and collector epoch regression."""
 
+import json
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 from Database.workers.metadata_backfiller import _CatalogBatch, _CycleAccessToken
@@ -85,6 +87,35 @@ class TestSpotifyDisconnect(AppTestCase):
         self.assertEqual(self._disconnect().status_code, 302)
         self.assertFalse(self.repo.isFileImported("alice", "alice-hash"))
         self.assertTrue(self.repo.isFileImported("bob", "bob-hash"))
+
+    def test_reimport_after_disconnect_restores_merged_plays_without_duplicates(self):
+        """The preserved import-only play must dedupe on the second pass, and
+        the one that went with its tracked row must come back."""
+        track = rawSpotifyTrackForTest("reimport")
+        startMerged, startImportOnly, msPlayed = 1_700_000_000, 1_700_010_000, 180_000
+        export = json.dumps([
+            {"ts": datetime.fromtimestamp(start + msPlayed // 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "ms_played": msPlayed, "spotify_track_uri": f"spotify:track:{track['id']}",
+             "master_metadata_track_name": track["name"],
+             "master_metadata_album_artist_name": track["artists"][0]["name"],
+             "master_metadata_album_album_name": "Album"}
+            for start in (startMerged, startImportOnly)])
+        conn = self.repo.connection()
+        with conn:
+            self.repo.upsertTrack(Client.formatTrack(track, embedPlaybackInfo=False))
+            self.repo.insertPlay("alice", track["id"], startMerged, msPlayed, None,
+                                 created_reason="listener_play (user: alice)")
+
+        def playTimes():
+            return [row[0] for row in conn.execute(
+                "SELECT played_at FROM plays WHERE username='alice' ORDER BY played_at")]
+
+        self.assertEqual(self.db.importHistoryBatch([export]), ["imported"])
+        self.assertEqual(playTimes(), [startMerged, startImportOnly])
+        self.assertEqual(self._disconnect().status_code, 302)
+        self.assertEqual(playTimes(), [startImportOnly])
+        self.assertEqual(self.db.importHistoryBatch([export]), ["imported"])
+        self.assertEqual(playTimes(), [startMerged, startImportOnly])
 
     def test_refused_cookie_login_keeps_the_current_app_session(self):
         """Forgetting the reconnect checkbox must not sign the owner out: a
