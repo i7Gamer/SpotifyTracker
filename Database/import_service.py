@@ -433,6 +433,8 @@ class ImportMixin:
             start=1,
         ):
             entry, track = self._splitEntryAndTrack(meta)
+            #< read by _planOverwriteCoverage's conflicting-duration check
+            entry["syntheticStart"] = exportType == "musicoletPremium"
             stagedTracks[track["id"]] = track
             stagedPlays.append(entry)
             if deferCommit:
@@ -1461,7 +1463,10 @@ class ImportMixin:
                 # Exact-key duplicates with different elapsed time cannot be
                 # reconciled safely in file order. Decide before deleting or
                 # updating any play; a later duplicate cannot shorten it.
-                if elapsedByKey.setdefault((trackId, start), elapsed) != elapsed:
+                # Not for Musicolet's synthetic starts: every CSV row restarts
+                # the same clock, so two copies of one song (album and single)
+                # share keys without describing one listen twice.
+                if not entry.get("syntheticStart") and elapsedByKey.setdefault((trackId, start), elapsed) != elapsed:
                     raise ConflictingImportDurationError("One Track ID and normalized start have conflicting elapsed times")
                 timing = _ImportMatchTiming(start, elapsed, catalogMsByTrack.get(trackId), bool(entry.get("isSkip")))
                 end = timing.end
